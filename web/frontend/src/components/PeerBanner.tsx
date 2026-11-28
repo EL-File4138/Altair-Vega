@@ -2,6 +2,7 @@ import { Show, For } from 'solid-js'
 import { Check, Users, UsersRound } from 'lucide-solid'
 
 import { peerName } from '../lib/identity'
+import { formatPathLabel } from '../lib/format'
 import { selectPeer, state } from '../lib/state'
 
 import PeerAvatar from './PeerAvatar'
@@ -63,9 +64,25 @@ export default function PeerBanner() {
                   </span>
                   <Show
                     when={selected()}
-                    fallback={<span class="pill pill-neutral peer-list-kind">{peerTypeLabel(peer.peerType, peer.label)}</span>}
+                    fallback={
+                      <span class="pill pill-neutral peer-list-kind">
+                        {formatPathLabel(peer.path) ?? peerTypeLabel(peer.peerType, peer.label)}
+                      </span>
+                    }
                   >
-                    <span class="peer-list-check"><Check size={16} /></span>
+                    <span class="peer-list-trailing">
+                      <Show when={formatPathLabel(peer.path)}>
+                        {(pathLabel) => (
+                          <span
+                            class="pill pill-neutral peer-list-kind"
+                            title={peer.icePair ? `ICE: ${peer.icePair.local}/${peer.icePair.remote}` : undefined}
+                          >
+                            {pathLabel()}
+                          </span>
+                        )}
+                      </Show>
+                      <span class="peer-list-check"><Check size={16} /></span>
+                    </span>
                   </Show>
                 </button>
               )

@@ -4,6 +4,8 @@ import {
   setNode,
   saveCode,
   setCode,
+  setPairingMode,
+  setPeerTransport,
   clearPeers,
   setConnectionState,
   setRoomConnection,
@@ -24,10 +26,12 @@ import { listReceivedFiles } from './lib/storage'
 import { makeStorageKey, fullMissingRanges, generateId } from './lib/format'
 import { encodeMessageBody, type MessageRenderMode } from './lib/message-format'
 import { generate_short_code, normalize_short_code } from './lib/short-code'
-import type { RendezvousEvent, RawBrowserEvent, BrowserEvent } from './lib/types'
+import { readPairingHashFromLocation } from './lib/local-pairing'
+import type { RendezvousEvent, RawBrowserEvent, BrowserEvent, PeerPath } from './lib/types'
 
 import Header from './components/Header'
 import CodeInput from './components/CodeInput'
+import LocalPairing from './components/LocalPairing'
 import PeerBanner from './components/PeerBanner'
 import ChatThread from './components/ChatThread'
 import ComposeBar from './components/ComposeBar'
@@ -44,11 +48,32 @@ export default function App() {
   let stopDiagnostics: (() => void) | undefined
   const [renderSidebarBackdrop, setRenderSidebarBackdrop] = createSignal(state.sidebarOpen)
   const [chatDragDepth, setChatDragDepth] = createSignal(0)
+  const [initialPairToken, setInitialPairToken] = createSignal<string | null>(null)
+  const receiveStartTimes = new Map<number, number>()
+
+  function resolvePeerPath(node: any, peerId: string): PeerPath {
+    try {
+      const raw = node?.last_peer_path?.(peerId)
+      if (raw === 'webrtc' || raw === 'relay' || raw === 'direct' || raw === 'unknown') {
+        setPeerTransport(peerId, raw)
+        return raw
+      }
+    } catch {
+      // Ignore path lookup errors on invalid peer IDs.
+    }
+    return 'unknown'
+  }
 
   onMount(async () => {
     stopDiagnostics = startDiagnostics()
     diagnostic('endpoint', 'start')
     document.documentElement.setAttribute('data-theme', state.theme)
+    const pairHashToken = readPairingHashFromLocation()
+    if (pairHashToken) {
+      setPairingMode('webrtc-local')
+      setInitialPairToken(pairHashToken)
+      window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`)
+    }
     const queryCode = new URLSearchParams(window.location.search).get('code')?.trim()
     if (queryCode) {
       try {
@@ -163,10 +188,16 @@ export default function App() {
     switch (event.type) {
       case 'ready': break
       case 'receivedMessage':
+        if (state.pairingMode === 'webrtc-local') upsertPeer(event.endpointId, Date.now(), 'browser-web', 'Local peer')
+        resolvePeerPath(node, event.endpointId)
         addChatMessage({ id: generateId(), direction: 'received', variant: 'text', peerEndpointId: event.endpointId, timestamp: Date.now(), text: event.body })
         break
       case 'sentMessage': break
       case 'receivedFileChunk': {
+        if (state.pairingMode === 'webrtc-local') upsertPeer(event.endpointId, Date.now(), 'browser-web', 'Local peer')
+        if (!receiveStartTimes.has(event.transferId)) {
+          receiveStartTimes.set(event.transferId, performance.now())
+        }
         const file = await persistReceivedChunk(event, node)
         upsertReceivedFile(file)
         updateFileInChat(file.storageKey, { bytesComplete: file.bytesComplete, completed: file.completed })
@@ -178,9 +209,25 @@ export default function App() {
         break
       }
       case 'receivedFileCompleted': {
+        const startedAt = receiveStartTimes.get(event.transferId)
+        receiveStartTimes.delete(event.transferId)
+        const durationMs = startedAt !== undefined ? Math.max(1, Math.round(performance.now() - startedAt)) : undefined
+        const path = resolvePeerPath(node, event.endpointId)
+        recordDiagnostic({
+          atMs: 0,
+          stage: 'transfer',
+          outcome: 'ok',
+          path,
+          ...(durationMs !== undefined ? { durationMs } : {}),
+        })
         const file = await markReceivedFileCompleted(event)
         upsertReceivedFile(file)
-        updateFileInChat(file.storageKey, { bytesComplete: file.sizeBytes, completed: true })
+        updateFileInChat(file.storageKey, {
+          bytesComplete: file.sizeBytes,
+          completed: true,
+          ...(durationMs !== undefined ? { durationMs } : {}),
+          path,
+        })
         addToast('success', `Received ${event.name}`)
         break
       }
@@ -197,12 +244,14 @@ export default function App() {
 
   async function handleSendMessage(text: string, mode: MessageRenderMode) {
     if (!state.node || !state.selectedPeerId) return
+    const targetPeerId = state.selectedPeerId
     const body = encodeMessageBody(text, mode)
     diagnostic('transfer', 'start')
     try {
-      await state.node.send_message(state.selectedPeerId, body)
-      diagnostic('transfer', 'ok')
-      addChatMessage({ id: generateId(), direction: 'sent', variant: 'text', peerEndpointId: state.selectedPeerId, timestamp: Date.now(), text: body })
+      await state.node.send_message(targetPeerId, body)
+      const path = resolvePeerPath(state.node, targetPeerId)
+      recordDiagnostic({ atMs: 0, stage: 'transfer', outcome: 'ok', path })
+      addChatMessage({ id: generateId(), direction: 'sent', variant: 'text', peerEndpointId: targetPeerId, timestamp: Date.now(), text: body })
     } catch (err) {
       diagnostic('transfer', 'failed')
       void submitDiagnostics('failure')
@@ -212,6 +261,7 @@ export default function App() {
 
   async function handleSendFile(file: File) {
     if (!state.node || !state.selectedPeerId) return
+    const targetPeerId = state.selectedPeerId
     diagnostic('transfer', 'start')
     try {
       const bytes = new Uint8Array(await file.arrayBuffer())
@@ -220,16 +270,19 @@ export default function App() {
       const storageKey = makeStorageKey(state.endpointId, hashHex)
       const mimeType = file.type || 'application/octet-stream'
       const blobUrl = URL.createObjectURL(new Blob([bytes], { type: mimeType }))
-      addChatMessage({ id: generateId(), direction: 'sent', variant: 'file', peerEndpointId: state.selectedPeerId, timestamp: Date.now(),
+      addChatMessage({ id: generateId(), direction: 'sent', variant: 'file', peerEndpointId: targetPeerId, timestamp: Date.now(),
         fileTransfer: { name: file.name, sizeBytes: bytes.byteLength, bytesComplete: 0, hashHex, mimeType, completed: bytes.byteLength === 0, storageKey, blobUrl },
       })
-      const resume = await requestResumeInfo(state.roomConnection, state.endpointId, state.selectedPeerId, {
+      const resume = await requestResumeInfo(state.roomConnection, state.endpointId, targetPeerId, {
         storageKey, hashHex, sizeBytes: bytes.byteLength, chunkSizeBytes: 256 * 1024, name: file.name, mimeType,
       })
       const missingRanges = resume?.missingRanges ?? fullMissingRanges(bytes.byteLength, 256 * 1024)
-      await state.node.send_file_with_ranges(state.selectedPeerId, file.name, mimeType, bytes, missingRanges)
-      diagnostic('transfer', 'ok')
-      updateFileInChat(storageKey, { bytesComplete: bytes.byteLength, completed: true })
+      const startedAt = performance.now()
+      await state.node.send_file_with_ranges(targetPeerId, file.name, mimeType, bytes, missingRanges)
+      const durationMs = Math.max(1, Math.round(performance.now() - startedAt))
+      const path = resolvePeerPath(state.node, targetPeerId)
+      recordDiagnostic({ atMs: 0, stage: 'transfer', outcome: 'ok', path, durationMs })
+      updateFileInChat(storageKey, { bytesComplete: bytes.byteLength, completed: true, durationMs, path })
     } catch (err) {
       diagnostic('transfer', 'failed')
       void submitDiagnostics('failure')
@@ -296,7 +349,17 @@ export default function App() {
 
         <aside class={`app-sidebar ${state.sidebarOpen ? 'is-open' : ''}`}>
           <div class="app-sidebar__top">
-            <CodeInput code={state.code} onCodeChange={setCode} onSubmit={handleCodeSubmit} onGenerate={handleGenerateCode} />
+            <Show
+              when={state.pairingMode === 'webrtc-local'}
+              fallback={
+                <CodeInput code={state.code} onCodeChange={setCode} onSubmit={handleCodeSubmit} onGenerate={handleGenerateCode} />
+              }
+            >
+              <LocalPairing
+                initialOfferToken={initialPairToken()}
+                onInitialOfferConsumed={() => setInitialPairToken(null)}
+              />
+            </Show>
             <PeerBanner />
           </div>
           <div class="app-sidebar__bottom">

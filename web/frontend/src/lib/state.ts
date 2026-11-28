@@ -1,6 +1,9 @@
 import { createStore, produce } from 'solid-js/store'
 import type {
   Peer,
+  PeerPath,
+  PairingMode,
+  IcePairSummary,
   ReceivedFile,
   RoomConnection,
   ChatMessage,
@@ -9,11 +12,16 @@ import type {
 } from './types'
 import type { WasmBrowserNode } from 'altair-vega-browser'
 import { generate_short_code } from './short-code'
+import { readPairingHashFromLocation } from './local-pairing'
+
+export const RENDEZVOUS_URL_STORAGE_KEY = 'altair-vega:rendezvous-url'
+export const PAIRING_MODE_STORAGE_KEY = 'altair-vega:pairing-mode'
 
 export type AppState = {
   node: WasmBrowserNode | null
   endpointId: string
   code: string
+  pairingMode: PairingMode
   connectionState: ConnectionState
   roomConnection: RoomConnection | null
   peers: Peer[]
@@ -26,6 +34,14 @@ export type AppState = {
   sidebarOpen: boolean
 }
 
+function getInitialPairingMode(): PairingMode {
+  if (readPairingHashFromLocation()) return 'webrtc-local'
+  const storedMode = window.localStorage.getItem(PAIRING_MODE_STORAGE_KEY)?.trim()
+  if (storedMode === 'webrtc-local') return 'webrtc-local'
+  const storedUrl = window.localStorage.getItem(RENDEZVOUS_URL_STORAGE_KEY)?.trim()
+  return storedUrl ? 'custom' : 'same-origin'
+}
+
 function getInitialTheme(): 'light' | 'dark' {
   const stored = window.localStorage.getItem('altair-vega:theme')
   if (stored === 'light' || stored === 'dark') return stored
@@ -36,6 +52,7 @@ const [state, setState] = createStore<AppState>({
   node: null,
   endpointId: '',
   code: generate_short_code(),
+  pairingMode: getInitialPairingMode(),
   connectionState: 'starting',
   roomConnection: null,
   peers: [],
@@ -49,6 +66,25 @@ const [state, setState] = createStore<AppState>({
 })
 
 export { state }
+
+export function setPairingMode(mode: PairingMode) {
+  setState('pairingMode', mode)
+}
+
+export function setPeerTransport(
+  endpointId: string,
+  path?: PeerPath,
+  icePair?: IcePairSummary,
+) {
+  setState(
+    produce((s) => {
+      const peer = s.peers.find((p) => p.endpointId === endpointId)
+      if (!peer) return
+      if (path !== undefined) peer.path = path
+      if (icePair !== undefined) peer.icePair = icePair
+    }),
+  )
+}
 
 export function setNode(node: WasmBrowserNode) {
   setState('node', node)

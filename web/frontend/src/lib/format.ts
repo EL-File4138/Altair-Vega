@@ -4,6 +4,26 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`
 }
 
+export function formatDuration(durationMs: number): string {
+  if (durationMs < 1000) return `${Math.max(1, Math.round(durationMs))}ms`
+  return `${(durationMs / 1000).toFixed(durationMs < 10_000 ? 2 : 1)}s`
+}
+
+export function formatThroughput(sizeBytes: number, durationMs: number): string {
+  if (sizeBytes <= 0 || durationMs <= 0) return ''
+  const bytesPerSec = sizeBytes / (durationMs / 1000)
+  if (bytesPerSec < 1024) return `${Math.round(bytesPerSec)} B/s`
+  if (bytesPerSec < 1024 * 1024) return `${(bytesPerSec / 1024).toFixed(1)} KiB/s`
+  return `${(bytesPerSec / (1024 * 1024)).toFixed(2)} MiB/s`
+}
+
+export function formatPathLabel(path?: string): string | null {
+  if (path === 'webrtc') return 'WebRTC'
+  if (path === 'relay') return 'Relay'
+  if (path === 'direct') return 'Direct'
+  return null
+}
+
 export function formatRelative(timestamp: number): string {
   const seconds = Math.max(0, Math.round((Date.now() - timestamp) / 1000))
   if (seconds < 60) return `${seconds}s ago`

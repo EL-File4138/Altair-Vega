@@ -46,11 +46,14 @@ pub enum Outcome {
     Application,
     Unknown,
 }
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub const WEBRTC_TRANSPORT_ID: u64 = 0x7765_6272; // "webr"
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Path {
     Direct,
     Relay,
+    Webrtc,
     Unknown,
 }
 impl Event {
@@ -119,10 +122,11 @@ impl Event {
 }
 
 impl Path {
-    fn from_transport(address: &TransportAddr) -> Self {
+    pub fn from_transport(address: &TransportAddr) -> Self {
         match address {
             TransportAddr::Ip(_) => Self::Direct,
             TransportAddr::Relay(_) => Self::Relay,
+            TransportAddr::Custom(custom) if custom.id() == WEBRTC_TRANSPORT_ID => Self::Webrtc,
             _ => Self::Unknown,
         }
     }
@@ -139,5 +143,23 @@ pub fn attach(builder: iroh::endpoint::Builder) -> iroh::endpoint::Builder {
     #[cfg(not(feature = "telemetry"))]
     {
         builder
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_classifies_webrtc_custom_transport() {
+        let webrtc = TransportAddr::Custom((WEBRTC_TRANSPORT_ID, &[0u8; 32][..]).into());
+        let other = TransportAddr::Custom((0x1234, &[0u8; 4][..]).into());
+
+        assert_eq!(Path::from_transport(&webrtc), Path::Webrtc);
+        assert_eq!(Path::from_transport(&other), Path::Unknown);
+        assert_eq!(
+            serde_json::to_string(&Path::Webrtc).expect("serialize webrtc path"),
+            "\"webrtc\""
+        );
     }
 }

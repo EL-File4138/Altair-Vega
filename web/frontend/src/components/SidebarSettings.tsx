@@ -1,12 +1,23 @@
-import { Show, For, createSignal, createEffect } from 'solid-js'
+import { Show, For, createSignal } from 'solid-js'
 import { Activity, ChevronDown, Copy, Fingerprint, RadioTower, Settings, Trash2 } from 'lucide-solid'
 
-import { state, addToast } from '../lib/state'
+import {
+  PAIRING_MODE_STORAGE_KEY,
+  RENDEZVOUS_URL_STORAGE_KEY,
+  addToast,
+  clearPeers,
+  setConnectionState,
+  setPairingMode,
+  setRoomConnection,
+  state,
+} from '../lib/state'
+import { diagnosticReport } from '../lib/diagnostics'
+import { formatPathLabel } from '../lib/format'
+import type { PairingMode } from '../lib/types'
 import packageInfo from '../../package.json'
 
 import './SidebarSettings.css'
 
-const RENDEZVOUS_URL_STORAGE_KEY = 'altair-vega:rendezvous-url'
 const RENDEZVOUS_HISTORY_KEY = 'altair-vega:rendezvous-history'
 const RELEASE_URL = `https://github.com/EL-File4138/Altair-Vega/releases/tag/v${packageInfo.version}`
 const TELEMETRY_URL = 'https://github.com/EL-File4138/Altair-Vega/wiki/Telemetry'
@@ -18,7 +29,7 @@ const TELEMETRY_URL = 'https://github.com/EL-File4138/Altair-Vega/wiki/Telemetry
  */
 const DEFAULT_RENDEZVOUS_URL = import.meta.env.VITE_DEFAULT_RENDEZVOUS_URL ?? ''
 
-type RendezvousOption = 'same-origin' | 'webrtc-local' | 'custom'
+type RendezvousOption = PairingMode
 
 function loadHistory(): string[] {
   try {
@@ -77,13 +88,6 @@ function validateWsUrl(input: string): string | null {
   }
 }
 
-function detectCurrentOption(): RendezvousOption {
-  const stored = window.localStorage.getItem(RENDEZVOUS_URL_STORAGE_KEY)?.trim()
-  if (!stored) return 'same-origin'
-  // TODO: detect webrtc-local when backend supports it
-  return 'custom'
-}
-
 function currentCustomUrl(): string {
   return window.localStorage.getItem(RENDEZVOUS_URL_STORAGE_KEY)?.trim() ?? ''
 }
@@ -91,10 +95,12 @@ function currentCustomUrl(): string {
 export default function SidebarSettings() {
   const [open, setOpen] = createSignal(false)
   const [copied, setCopied] = createSignal(false)
-  const [selectedOption, setSelectedOption] = createSignal<RendezvousOption>(detectCurrentOption())
+  const [diagCopied, setDiagCopied] = createSignal(false)
   const [customInput, setCustomInput] = createSignal(currentCustomUrl() || DEFAULT_RENDEZVOUS_URL)
   const [inputError, setInputError] = createSignal<string | null>(null)
   const [history, setHistory] = createSignal(fullHistory())
+
+  const selectedOption = () => state.pairingMode
 
   const wasmStatus = () => {
     if (state.node) return 'Loaded'
@@ -102,21 +108,44 @@ export default function SidebarSettings() {
     return 'Unavailable'
   }
 
+  const selectedPeerPath = () => {
+    const peer = state.peers.find((p) => p.endpointId === state.selectedPeerId)
+    if (!peer?.path) return null
+    const label = formatPathLabel(peer.path)
+    if (!label) return null
+    if (peer.path === 'webrtc' && peer.icePair) {
+      return `${label} (${peer.icePair.local}/${peer.icePair.remote})`
+    }
+    return label
+  }
+
+  const switchOutOfActiveRoom = () => {
+    state.roomConnection?.close()
+    setRoomConnection(null)
+    clearPeers()
+    if (state.node) setConnectionState('ready')
+  }
+
   const handleOptionChange = (option: RendezvousOption) => {
-    setSelectedOption(option)
     setInputError(null)
 
     if (option === 'same-origin') {
+      window.localStorage.removeItem(PAIRING_MODE_STORAGE_KEY)
       window.localStorage.removeItem(RENDEZVOUS_URL_STORAGE_KEY)
-      addToast('info', 'Rendezvous set to same origin. Reload to apply.')
+      switchOutOfActiveRoom()
+      setPairingMode('same-origin')
+      addToast('info', 'Switched to same-origin rendezvous')
     } else if (option === 'webrtc-local') {
-      // Placeholder: backend integration needed
-      addToast('info', 'WebRTC local discovery is not yet available')
-      setSelectedOption(detectCurrentOption()) // revert
-    }
-    // 'custom' just shows the input, doesn't apply until confirmed
-    if (option === 'custom' && !customInput()) {
-      setCustomInput(DEFAULT_RENDEZVOUS_URL)
+      window.localStorage.setItem(PAIRING_MODE_STORAGE_KEY, 'webrtc-local')
+      switchOutOfActiveRoom()
+      setPairingMode('webrtc-local')
+      addToast('info', 'Switched to Local (no server) pairing')
+    } else if (option === 'custom') {
+      window.localStorage.removeItem(PAIRING_MODE_STORAGE_KEY)
+      setPairingMode('custom')
+      if (!customInput()) {
+        setCustomInput(DEFAULT_RENDEZVOUS_URL)
+      }
     }
   }
 
@@ -127,20 +156,36 @@ export default function SidebarSettings() {
       return
     }
     setInputError(null)
+    window.localStorage.removeItem(PAIRING_MODE_STORAGE_KEY)
     window.localStorage.setItem(RENDEZVOUS_URL_STORAGE_KEY, validated)
     addToHistory(validated)
     setHistory(fullHistory())
     setCustomInput(validated)
-    addToast('success', 'Rendezvous URL saved. Reload to apply.')
+    switchOutOfActiveRoom()
+    setPairingMode('custom')
+    addToast('success', 'Rendezvous URL saved')
   }
 
   const handlePickHistory = (url: string) => {
     setCustomInput(url)
     setInputError(null)
+    window.localStorage.removeItem(PAIRING_MODE_STORAGE_KEY)
     window.localStorage.setItem(RENDEZVOUS_URL_STORAGE_KEY, url)
     addToHistory(url)
     setHistory(fullHistory())
-    addToast('success', 'Rendezvous URL saved. Reload to apply.')
+    switchOutOfActiveRoom()
+    setPairingMode('custom')
+    addToast('success', 'Rendezvous URL saved')
+  }
+
+  const handleCopyDiagnostics = async () => {
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(diagnosticReport(), null, 2))
+      setDiagCopied(true)
+      window.setTimeout(() => setDiagCopied(false), 1200)
+    } catch (err) {
+      addToast('error', `Copy failed: ${err instanceof Error ? err.message : String(err)}`)
+    }
   }
 
   const handleRemoveHistory = (url: string) => {
@@ -192,12 +237,11 @@ export default function SidebarSettings() {
                 </div>
               </label>
 
-              <label class="rendezvous-option rendezvous-option--disabled" classList={{ 'rendezvous-option--selected': selectedOption() === 'webrtc-local' }}>
+              <label class="rendezvous-option" classList={{ 'rendezvous-option--selected': selectedOption() === 'webrtc-local' }}>
                 <input type="radio" name="rendezvous" class="rendezvous-radio" checked={selectedOption() === 'webrtc-local'} onChange={() => handleOptionChange('webrtc-local')} />
                 <div class="rendezvous-option__content">
-                  <span class="rendezvous-option__label">Local network (WebRTC)</span>
-                  <span class="rendezvous-option__desc">Discover peers on the same network</span>
-                  <span class="pill pill-neutral">Coming soon</span>
+                  <span class="rendezvous-option__label">Local (no server)</span>
+                  <span class="rendezvous-option__desc">Pair directly via QR or text on your network</span>
                 </div>
               </label>
 
@@ -277,7 +321,18 @@ export default function SidebarSettings() {
               <Activity size={14} />
               Status
             </div>
-            <div class="sidebar-settings__value">{state.connectionState} / WASM: {wasmStatus()}</div>
+            <div class="sidebar-settings__value">
+              {state.connectionState} / WASM: {wasmStatus()}
+              <Show when={selectedPeerPath()}>
+                {` / Path: ${selectedPeerPath()}`}
+              </Show>
+            </div>
+            <div>
+              <button class="btn btn-ghost btn-sm" type="button" onClick={() => void handleCopyDiagnostics()}>
+                <Copy size={13} />
+                {diagCopied() ? 'Diagnostics copied' : 'Copy diagnostics JSON'}
+              </button>
+            </div>
           </div>
 
           <footer class="sidebar-settings__footer" aria-label="Project links">

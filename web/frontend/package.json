@@ -21,6 +21,7 @@
   "dependencies": {
     "altair-vega-browser": "file:./pkg",
     "dompurify": "^3.5.0",
+    "jsqr": "^1.4.0",
     "lucide-solid": "^1.80.0",
     "marked": "^18.3.0",
     "qrcode-generator": "^2.0.4",

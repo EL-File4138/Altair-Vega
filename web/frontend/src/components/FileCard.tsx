@@ -1,7 +1,7 @@
 import { Show, createSignal, createEffect, onCleanup } from 'solid-js'
 import { CheckCircle2, Download, FileText, Loader2 } from 'lucide-solid'
 
-import { formatBytes, formatPercent, joinChunks, isImageMime, isSafeToOpen } from '../lib/format'
+import { formatBytes, formatDuration, formatPercent, formatThroughput, joinChunks, isImageMime, isSafeToOpen } from '../lib/format'
 import { loadReceivedFileChunks, loadReceivedFileManifest } from '../lib/storage'
 import { addToast } from '../lib/state'
 import type { ChatMessage } from '../lib/types'
@@ -29,6 +29,13 @@ export default function FileCard(props: FileCardProps) {
   const statusLabel = () => {
     if (!isCompleted()) return isReceived() ? 'Incomplete' : 'Sending'
     return isReceived() ? 'Received' : 'Sent'
+  }
+  const completionSummary = () => {
+    const durationMs = ft().durationMs
+    if (!isCompleted() || !durationMs || durationMs <= 0) return null
+    const rate = formatThroughput(ft().sizeBytes, durationMs)
+    const elapsed = formatDuration(durationMs)
+    return rate ? `${rate} · ${elapsed}` : elapsed
   }
 
   // Build image preview URL (sent via blobUrl, received from IndexedDB)
@@ -157,6 +164,14 @@ export default function FileCard(props: FileCardProps) {
                 <span>{progressPercent()}</span>
               </div>
             </div>
+          </Show>
+
+          <Show when={completionSummary()}>
+            {(summary) => (
+              <div class="file-card-progress-meta">
+                <span>{summary()}</span>
+              </div>
+            )}
           </Show>
 
         </div>

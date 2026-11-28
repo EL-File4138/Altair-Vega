@@ -165,6 +165,16 @@ mod browser {
             .unwrap_or("unknown")
     }
 
+    fn record_selected_path(shared: &BrowserSharedState, connection: &Connection) -> &'static str {
+        let label = selected_path_label(connection);
+        shared
+            .last_peer_paths
+            .lock()
+            .expect("last peer path mutex should not be poisoned")
+            .insert(connection.remote_id(), label);
+        label
+    }
+
     impl iroh::endpoint::EndpointHooks for DiagnosticHooks {
         async fn before_connect<'a>(
             &'a self,
@@ -181,12 +191,7 @@ mod browser {
             connection: &'a Connection,
         ) -> iroh::endpoint::AfterHandshakeOutcome {
             let remote_id = connection.remote_id();
-            let initial_path = selected_path_label(connection);
-            self.shared
-                .last_peer_paths
-                .lock()
-                .expect("last peer path mutex should not be poisoned")
-                .insert(remote_id, initial_path);
+            let initial_path = record_selected_path(&self.shared, connection);
             tracing::info!(
                 peer = %remote_id.fmt_short(),
                 path = initial_path,
@@ -330,6 +335,7 @@ mod browser {
                 .read_to_end(MAX_MESSAGE_BYTES)
                 .await
                 .context("read browser ack")?;
+            record_selected_path(&self.shared, &connection);
             connection.close(0u8.into(), b"done");
             self.shared
                 .event_sender
@@ -430,6 +436,7 @@ mod browser {
                 .read_to_end(1024)
                 .await
                 .context("read browser file ack")?;
+            record_selected_path(&self.shared, &connection);
             connection.close(0u8.into(), b"done");
 
             self.shared
@@ -505,6 +512,7 @@ mod browser {
                 })
                 .await
                 .ok();
+            record_selected_path(&self.shared, connection);
             send.write_all(b"ok").await.map_err(map_accept_error)?;
             send.finish()?;
             connection.closed().await;
@@ -620,6 +628,7 @@ mod browser {
                     .ok();
             }
 
+            record_selected_path(&self.shared, connection);
             send.write_all(b"ok").await.map_err(map_accept_error)?;
             send.finish()?;
             if bytes_complete >= header.descriptor.size_bytes {

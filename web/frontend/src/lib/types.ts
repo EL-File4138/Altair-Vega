@@ -114,11 +114,22 @@ export type ResumeReplyPayload = {
 
 export type ResumeRelayPayload = ResumeQueryPayload | ResumeReplyPayload
 
+export type PairingMode = 'same-origin' | 'webrtc-local' | 'custom'
+
+export type PeerPath = 'webrtc' | 'relay' | 'direct' | 'unknown'
+
+export type IcePairSummary = {
+  local: 'host' | 'srflx' | 'prflx' | 'relay' | 'unknown'
+  remote: 'host' | 'srflx' | 'prflx' | 'relay' | 'unknown'
+}
+
 export type Peer = {
   endpointId: string
   lastSeenAt: number
   peerType?: string
   label?: string
+  path?: PeerPath
+  icePair?: IcePairSummary
 }
 
 export type ReceivedFile = {
@@ -163,6 +174,8 @@ export type ChatMessage = {
     completed: boolean
     storageKey: string
     blobUrl?: string
+    durationMs?: number
+    path?: PeerPath
   }
 }
 

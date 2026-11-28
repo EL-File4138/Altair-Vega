@@ -16,7 +16,7 @@ use iroh_base::CustomAddr;
 use n0_future::Stream;
 
 /// Custom transport identifier for Altair-Vega's browser WebRTC DataChannel transport ("webr").
-pub const WEBRTC_TRANSPORT_ID: u64 = 0x7765_6272;
+pub const WEBRTC_TRANSPORT_ID: u64 = altair_vega::diagnostics::WEBRTC_TRANSPORT_ID;
 
 const INBOUND_CHANNEL_CAPACITY: usize = 512;
 

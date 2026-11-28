@@ -1,15 +1,22 @@
 export const MAX_REPORT_BYTES = 32 * 1024
 export const MAX_EVENTS = 96
-export const STAGES = ['startup', 'endpoint', 'rendezvous', 'dial', 'handshake', 'path', 'transfer', 'close', 'network', 'visibility', 'session'] as const
+export const STAGES = ['startup', 'endpoint', 'rendezvous', 'dial', 'handshake', 'path', 'webrtc', 'transfer', 'close', 'network', 'visibility', 'session'] as const
 export const OUTCOMES = ['start', 'ok', 'failed', 'timeout', 'retry', 'offline', 'online', 'hidden', 'visible', 'normal', 'transport', 'application', 'unknown'] as const
+export const PATHS = ['direct', 'relay', 'webrtc', 'unknown'] as const
+export const ICE_CANDIDATE_TYPES = ['host', 'srflx', 'prflx', 'relay', 'unknown'] as const
+export type DiagnosticPath = typeof PATHS[number]
+export type IceCandidateType = typeof ICE_CANDIDATE_TYPES[number]
 export type DiagnosticEvent = {
   atMs: number
   stage: typeof STAGES[number]
   outcome: typeof OUTCOMES[number]
-  path?: 'direct' | 'relay' | 'unknown'
+  path?: DiagnosticPath
+  iceLocal?: IceCandidateType
+  iceRemote?: IceCandidateType
   rttMs?: number
   lostPackets?: number
   sentDatagrams?: number
+  durationMs?: number
   attempt?: number
 }
 export type DiagnosticReport = {
@@ -31,10 +38,12 @@ function integer(value: unknown, max = Number.MAX_SAFE_INTEGER): value is number
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= max
 }
 export function validEvent(value: unknown): value is DiagnosticEvent {
-  if (!object(value) || !only(value, ['atMs', 'stage', 'outcome', 'path', 'rttMs', 'lostPackets', 'sentDatagrams', 'attempt'])) return false
+  if (!object(value) || !only(value, ['atMs', 'stage', 'outcome', 'path', 'iceLocal', 'iceRemote', 'rttMs', 'lostPackets', 'sentDatagrams', 'durationMs', 'attempt'])) return false
   return integer(value.atMs) && STAGES.some((s) => s === value.stage) && OUTCOMES.some((s) => s === value.outcome)
-    && (value.path === undefined || ['direct', 'relay', 'unknown'].some((path) => path === value.path))
-    && ['rttMs', 'lostPackets', 'sentDatagrams', 'attempt'].every((key) => value[key] === undefined || integer(value[key]))
+    && (value.path === undefined || PATHS.some((path) => path === value.path))
+    && (value.iceLocal === undefined || ICE_CANDIDATE_TYPES.some((kind) => kind === value.iceLocal))
+    && (value.iceRemote === undefined || ICE_CANDIDATE_TYPES.some((kind) => kind === value.iceRemote))
+    && ['rttMs', 'lostPackets', 'sentDatagrams', 'durationMs', 'attempt'].every((key) => value[key] === undefined || integer(value[key]))
 }
 export function validReport(value: unknown): value is DiagnosticReport {
   if (!object(value) || !only(value, ['schema', 'reportId', 'version', 'runtime', 'platform', 'events'])) return false

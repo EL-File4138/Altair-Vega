@@ -34,6 +34,29 @@ test('strict allowlist rejects payload/identity fields and malformed metrics', (
   assert.equal(validReport({ ...report(), events: Array(97).fill(report().events[0]) }), false)
   assert.equal(validReport({ ...report(), events: [] }), false)
 })
+test('accepts webrtc path, candidate-pair types, and duration without allowing raw ice strings', () => {
+  assert.equal(validReport({
+    ...report(),
+    events: [
+      { atMs: 10, stage: 'webrtc', outcome: 'ok', path: 'webrtc', iceLocal: 'host', iceRemote: 'srflx' },
+      { atMs: 500, stage: 'transfer', outcome: 'ok', path: 'webrtc', iceLocal: 'host', iceRemote: 'srflx', durationMs: 490 },
+    ],
+  }), true)
+  for (const key of ['candidate', 'iceCandidate', 'sdp', 'address', 'port', 'localAddress', 'remoteAddress']) {
+    assert.equal(validReport({
+      ...report(),
+      events: [{ atMs: 10, stage: 'webrtc', outcome: 'ok', [key]: 'candidate:1 1 UDP 2122252543 192.0.2.1 54321 typ host' }],
+    }), false)
+  }
+  assert.equal(validReport({
+    ...report(),
+    events: [{ atMs: 10, stage: 'webrtc', outcome: 'ok', iceLocal: '192.0.2.1' }],
+  }), false)
+  assert.equal(validReport({
+    ...report(),
+    events: [{ atMs: 10, stage: 'transfer', outcome: 'ok', durationMs: -1 }],
+  }), false)
+})
 test('persists only validated JSON with server-generated key before acknowledging', async () => {
   const f = fixture()
   assert.equal((await f.send(report())).status, 201)

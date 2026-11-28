@@ -123,31 +123,85 @@ export function upsertPeer(endpointId: string, connectedAt: number, peerType?: s
 
   const existing = state.peers.find((p) => p.endpointId === endpointId)
   if (existing) {
+    const rejoined = Boolean(existing.left)
     setState(
       produce((s) => {
         const peer = s.peers.find((p) => p.endpointId === endpointId)
         if (peer) {
           peer.lastSeenAt = connectedAt
+          peer.left = false
           if (peerType !== undefined) peer.peerType = peerType
           if (label !== undefined) peer.label = label
         }
       }),
     )
-    return false
+    if (!state.selectedPeerId) {
+      setState('selectedPeerId', endpointId)
+    }
+    return rejoined
   }
 
   setState(
     produce((s) => {
-      s.peers.push({ endpointId, lastSeenAt: connectedAt, peerType, label })
+      s.peers.push({ endpointId, lastSeenAt: connectedAt, peerType, label, left: false })
     }),
   )
 
-  // Auto-select if only peer
-  if (state.peers.length === 1) {
+  // Auto-select if nothing is selected yet
+  if (!state.selectedPeerId) {
     setState('selectedPeerId', endpointId)
   }
 
   return true
+}
+
+export function markPeerLeft(endpointId: string): boolean {
+  const existing = state.peers.find((p) => p.endpointId === endpointId)
+  if (!existing || existing.left) return false
+
+  setState(
+    produce((s) => {
+      const peer = s.peers.find((p) => p.endpointId === endpointId)
+      if (!peer) return
+      peer.left = true
+      peer.path = undefined
+      peer.icePair = undefined
+    }),
+  )
+  return true
+}
+
+export function reconcileRoomPeers(
+  activePeers: Array<{ endpointId: string; connectedAt: number; peerType?: string; label?: string }>,
+) {
+  const selfId = state.endpointId
+  const activeIds = new Set(activePeers.map((p) => p.endpointId))
+
+  setState(
+    produce((s) => {
+      const nextPeers: Peer[] = []
+      for (const peer of s.peers) {
+        if (activeIds.has(peer.endpointId)) {
+          nextPeers.push(peer)
+          continue
+        }
+        const hasHistory = (s.chatMessages[peer.endpointId]?.length ?? 0) > 0
+        if (hasHistory || s.selectedPeerId === peer.endpointId) {
+          peer.left = true
+          peer.path = undefined
+          peer.icePair = undefined
+          nextPeers.push(peer)
+        }
+      }
+      s.peers = nextPeers
+    }),
+  )
+
+  for (const peer of activePeers) {
+    if (peer.endpointId !== selfId) {
+      upsertPeer(peer.endpointId, peer.connectedAt, peer.peerType, peer.label)
+    }
+  }
 }
 
 export function removePeer(endpointId: string): boolean {
@@ -211,7 +265,11 @@ export function updateFileInChat(storageKey: string, update: Partial<ChatMessage
           (m) => m.variant === 'file' && m.fileTransfer?.storageKey === storageKey,
         )
         if (msg?.fileTransfer) {
-          Object.assign(msg.fileTransfer, update)
+          const next = { ...update }
+          if (next.bytesComplete !== undefined && msg.fileTransfer.bytesComplete > next.bytesComplete) {
+            next.bytesComplete = msg.fileTransfer.bytesComplete
+          }
+          Object.assign(msg.fileTransfer, next)
           return
         }
       }

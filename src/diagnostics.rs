@@ -130,6 +130,15 @@ impl Path {
             _ => Self::Unknown,
         }
     }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Relay => "relay",
+            Self::Webrtc => "webrtc",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 /// Keep normal third-party builds free of the collector and its HTTP client.

@@ -2,7 +2,9 @@ pub mod webrtc_transport;
 
 #[cfg(target_arch = "wasm32")]
 mod browser {
-    use altair_vega::diagnostics::{Event as DiagnosticEvent, Outcome, Stage};
+    use altair_vega::diagnostics::{
+        Event as DiagnosticEvent, Outcome, Path as DiagnosticPath, Stage,
+    };
     use altair_vega::{FileChunkRange, FileDescriptor, ShortCode};
     use anyhow::{Context, Result};
     use async_channel::Sender;
@@ -26,13 +28,14 @@ mod browser {
     use wasm_streams::{ReadableStream, readable::sys::ReadableStream as JsReadableStream};
 
     use crate::webrtc_transport::{
-        PreferWebRtcPathSelector, WebRtcTransport, is_webrtc_transport_addr, peer_custom_addr,
+        PreferWebRtcPathSelector, WebRtcTransport, peer_custom_addr,
         wasm_bridge::WasmDataChannelSink,
     };
 
     const WEB_MESSAGE_ALPN: &[u8] = b"altair-vega/browser-message/1";
     const WEB_FILE_ALPN: &[u8] = b"altair-vega/browser-file/1";
     const MAX_MESSAGE_BYTES: usize = 256 * 1024;
+    const FILE_CHUNK_SIZE_BYTES: u32 = 256 * 1024;
     const FILE_CHUNK_HEADER_BYTES: usize = 8 + 4 + 32;
 
     #[derive(Debug, Clone)]
@@ -144,24 +147,12 @@ mod browser {
         shared: Arc<BrowserSharedState>,
     }
 
-    fn transport_path_label(addr: &TransportAddr) -> &'static str {
-        if is_webrtc_transport_addr(addr) {
-            "webrtc"
-        } else if addr.is_ip() {
-            "direct"
-        } else if addr.is_relay() {
-            "relay"
-        } else {
-            "unknown"
-        }
-    }
-
     fn selected_path_label(connection: &Connection) -> &'static str {
         connection
             .paths()
             .iter()
             .find(|path| path.is_selected())
-            .map(|path| transport_path_label(path.remote_addr()))
+            .map(|path| DiagnosticPath::from_transport(path.remote_addr()).as_str())
             .unwrap_or("unknown")
     }
 
@@ -220,10 +211,11 @@ mod browser {
                 use n0_future::StreamExt;
 
                 while let Some(change) = changes.next().await {
-                    if matches!(change, iroh::endpoint::PathEvent::Selected { .. })
-                        && let Some(conn) = weak.upgrade()
+                    if let iroh::endpoint::PathEvent::Selected {
+                        ref remote_addr, ..
+                    } = change
                     {
-                        let label = selected_path_label(&conn);
+                        let label = DiagnosticPath::from_transport(remote_addr).as_str();
                         shared
                             .last_peer_paths
                             .lock()
@@ -365,16 +357,23 @@ mod browser {
             endpoint_id: EndpointId,
             name: String,
             mime_type: String,
-            bytes: Vec<u8>,
+            bytes: js_sys::Uint8Array,
             missing_ranges: Option<Vec<FileChunkRange>>,
+            precomputed_hash: Option<[u8; 32]>,
         ) -> Result<()> {
             let transfer_id = self.shared.next_transfer_id.fetch_add(1, Ordering::Relaxed);
+            let total_len = bytes.byte_length();
+            let file_hash = match precomputed_hash {
+                Some(hash) => hash,
+                None => hash_js_bytes(&bytes),
+            };
             let descriptor = FileDescriptor {
                 name: name.clone(),
-                size_bytes: bytes.len() as u64,
-                hash: *blake3::hash(&bytes).as_bytes(),
-                chunk_size_bytes: 256 * 1024,
+                size_bytes: u64::from(total_len),
+                hash: file_hash,
+                chunk_size_bytes: FILE_CHUNK_SIZE_BYTES,
             };
+            let hash_hex = hex::encode(descriptor.hash);
             let header = BrowserFileHeader {
                 transfer_id,
                 descriptor: descriptor.clone(),
@@ -406,37 +405,38 @@ mod browser {
                 }]
             });
 
+            let mut chunk_buf = vec![0u8; (FILE_CHUNK_SIZE_BYTES as usize).min(total_len as usize)];
+            let mut chunk_header = [0u8; FILE_CHUNK_HEADER_BYTES];
             let mut bytes_complete = 0u64;
+            let endpoint_id_str = endpoint_id.to_string();
             for range in ranges {
                 for chunk_index in range.start..range.end {
-                    let (chunk, chunk_hash) = read_chunk(&bytes, &descriptor, chunk_index)?;
-                    let chunk_len =
-                        u32::try_from(chunk.len()).context("browser file chunk too large")?;
-                    send.write_all(&chunk_index.to_be_bytes())
+                    let (chunk_len, chunk_hash) =
+                        copy_js_chunk(&bytes, &descriptor, chunk_index, &mut chunk_buf)?;
+                    let chunk_len_u32 =
+                        u32::try_from(chunk_len).context("browser file chunk too large")?;
+                    chunk_header[..8].copy_from_slice(&chunk_index.to_be_bytes());
+                    chunk_header[8..12].copy_from_slice(&chunk_len_u32.to_be_bytes());
+                    chunk_header[12..].copy_from_slice(&chunk_hash);
+                    send.write_all(&chunk_header)
                         .await
-                        .context("write file chunk index")?;
-                    send.write_all(&chunk_len.to_be_bytes())
-                        .await
-                        .context("write file chunk length")?;
-                    send.write_all(&chunk_hash)
-                        .await
-                        .context("write file chunk hash")?;
-                    send.write_all(&chunk)
+                        .context("write file chunk header")?;
+                    send.write_all(&chunk_buf[..chunk_len])
                         .await
                         .context("write file chunk payload")?;
-                    bytes_complete += u64::from(chunk_len);
+                    bytes_complete += u64::from(chunk_len_u32);
                     self.shared
                         .event_sender
                         .send(BrowserEvent::SentFileChunk {
-                            endpoint_id: endpoint_id.to_string(),
+                            endpoint_id: endpoint_id_str.clone(),
                             transfer_id,
                             chunk_index,
                             name: name.clone(),
                             size_bytes: descriptor.size_bytes,
                             chunk_size_bytes: descriptor.chunk_size_bytes,
-                            chunk_bytes: chunk_len,
+                            chunk_bytes: chunk_len_u32,
                             bytes_complete,
-                            hash_hex: hex::encode(descriptor.hash),
+                            hash_hex: hash_hex.clone(),
                             mime_type: header.mime_type.clone(),
                         })
                         .await
@@ -454,7 +454,7 @@ mod browser {
             self.shared
                 .event_sender
                 .send(BrowserEvent::SentFile {
-                    endpoint_id: endpoint_id.to_string(),
+                    endpoint_id: endpoint_id_str,
                     transfer_id,
                     name,
                     size_bytes: descriptor.size_bytes,
@@ -580,6 +580,7 @@ mod browser {
                 .map_err(map_accept_error)?;
             let header: BrowserFileHeader =
                 serde_json::from_slice(&header_bytes).map_err(map_accept_error)?;
+            let hash_hex = hex::encode(header.descriptor.hash);
 
             let mut bytes_complete = 0u64;
 
@@ -633,7 +634,7 @@ mod browser {
                         chunk_size_bytes: header.descriptor.chunk_size_bytes,
                         chunk_bytes: chunk_len as u32,
                         bytes_complete,
-                        hash_hex: hex::encode(header.descriptor.hash),
+                        hash_hex: hash_hex.clone(),
                         mime_type: header.mime_type.clone(),
                     })
                     .await
@@ -651,7 +652,7 @@ mod browser {
                         transfer_id: header.transfer_id,
                         name: header.descriptor.name,
                         size_bytes: header.descriptor.size_bytes,
-                        hash_hex: hex::encode(header.descriptor.hash),
+                        hash_hex,
                         mime_type: header.mime_type,
                     })
                     .await
@@ -718,7 +719,11 @@ mod browser {
             Ok(())
         }
 
-        pub fn detach_webrtc_channel(&self, endpoint_id: String) -> Result<(), JsError> {
+        pub fn detach_webrtc_channel(
+            &self,
+            endpoint_id: String,
+            channel: Option<web_sys::RtcDataChannel>,
+        ) -> Result<(), JsError> {
             let endpoint_id: EndpointId = endpoint_id
                 .parse()
                 .context("parse endpoint id")
@@ -726,7 +731,7 @@ mod browser {
             self.inner
                 .webrtc_transport
                 .sink()
-                .detach_channel(endpoint_id);
+                .detach_channel(endpoint_id, channel.as_ref());
             Ok(())
         }
 
@@ -812,6 +817,7 @@ mod browser {
                 mime_type,
                 bytes,
                 wasm_bindgen::JsValue::NULL,
+                None,
             )
             .await
         }
@@ -823,6 +829,7 @@ mod browser {
             mime_type: String,
             bytes: js_sys::Uint8Array,
             missing_ranges: wasm_bindgen::JsValue,
+            hash_hex: Option<String>,
         ) -> Result<(), JsError> {
             let endpoint_id = endpoint_id
                 .parse()
@@ -836,8 +843,27 @@ mod browser {
                         .map_err(to_js_err)?,
                 )
             };
+            let precomputed_hash = match hash_hex {
+                Some(hex_str) if !hex_str.is_empty() => {
+                    let decoded = hex::decode(hex_str)
+                        .context("decode precomputed file hash")
+                        .map_err(to_js_err)?;
+                    let arr: [u8; 32] = decoded
+                        .try_into()
+                        .map_err(|_| JsError::new("invalid precomputed file hash length"))?;
+                    Some(arr)
+                }
+                _ => None,
+            };
             self.inner
-                .send_file_inner(endpoint_id, name, mime_type, bytes.to_vec(), missing_ranges)
+                .send_file_inner(
+                    endpoint_id,
+                    name,
+                    mime_type,
+                    bytes,
+                    missing_ranges,
+                    precomputed_hash,
+                )
                 .await
                 .map_err(to_js_err)?;
             Ok(())
@@ -886,7 +912,7 @@ mod browser {
 
     #[wasm_bindgen]
     pub fn hash_bytes_hex(bytes: js_sys::Uint8Array) -> String {
-        hex::encode(blake3::hash(&bytes.to_vec()).as_bytes())
+        hex::encode(hash_js_bytes(&bytes))
     }
 
     fn to_js_err(err: impl Into<anyhow::Error>) -> JsError {
@@ -945,22 +971,47 @@ mod browser {
         }
     }
 
-    fn read_chunk(
-        bytes: &[u8],
+    fn hash_js_bytes(bytes: &js_sys::Uint8Array) -> [u8; 32] {
+        let total = bytes.byte_length();
+        let mut hasher = blake3::Hasher::new();
+        if total == 0 {
+            return *hasher.finalize().as_bytes();
+        }
+        let step = FILE_CHUNK_SIZE_BYTES;
+        let mut buf = vec![0u8; (step as usize).min(total as usize)];
+        let mut offset = 0u32;
+        while offset < total {
+            let end = offset.saturating_add(step).min(total);
+            let len = (end - offset) as usize;
+            bytes.subarray(offset, end).copy_to(&mut buf[..len]);
+            hasher.update(&buf[..len]);
+            offset = end;
+        }
+        *hasher.finalize().as_bytes()
+    }
+
+    fn copy_js_chunk(
+        bytes: &js_sys::Uint8Array,
         descriptor: &FileDescriptor,
         chunk_index: u64,
-    ) -> Result<(Vec<u8>, [u8; 32])> {
+        buf: &mut [u8],
+    ) -> Result<(usize, [u8; 32])> {
         let chunk_size = u64::from(descriptor.chunk_size_bytes);
         let start =
-            usize::try_from(chunk_index * chunk_size).context("browser chunk start overflow")?;
-        let end = usize::try_from(((chunk_index + 1) * chunk_size).min(descriptor.size_bytes))
+            u32::try_from(chunk_index * chunk_size).context("browser chunk start overflow")?;
+        let end = u32::try_from(((chunk_index + 1) * chunk_size).min(descriptor.size_bytes))
             .context("browser chunk end overflow")?;
-        if start > end || end > bytes.len() {
+        let total = bytes.byte_length();
+        if start > end || end > total {
             anyhow::bail!("browser chunk range out of bounds");
         }
-        let chunk = bytes[start..end].to_vec();
-        let hash = *blake3::hash(&chunk).as_bytes();
-        Ok((chunk, hash))
+        let len = (end - start) as usize;
+        if len > buf.len() {
+            anyhow::bail!("browser chunk exceeds buffer capacity");
+        }
+        bytes.subarray(start, end).copy_to(&mut buf[..len]);
+        let hash = *blake3::hash(&buf[..len]).as_bytes();
+        Ok((len, hash))
     }
 }
 

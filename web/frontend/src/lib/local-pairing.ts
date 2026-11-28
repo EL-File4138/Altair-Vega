@@ -15,6 +15,7 @@ const ENDPOINT_ID_PATTERN = /^[0-9a-f]{64}$/i
 const MAX_SDP_BYTES = 16 * 1024
 const MAX_RELAY_URL_CHARS = 512
 const MAX_TOKEN_CHARS = 24 * 1024
+const MAX_DECOMPRESSED_BYTES = 32 * 1024
 
 function bytesToBase64Url(bytes: Uint8Array): string {
   let binary = ''
@@ -30,7 +31,12 @@ function base64UrlToBytes(input: string): Uint8Array {
   const normalized = input.replace(/-/g, '+').replace(/_/g, '/')
   const padLen = (4 - (normalized.length % 4)) % 4
   const padded = normalized + '='.repeat(padLen)
-  const binary = atob(padded)
+  let binary: string
+  try {
+    binary = atob(padded)
+  } catch {
+    throw new Error('Corrupted pairing payload')
+  }
   const bytes = new Uint8Array(binary.length)
   for (let i = 0; i < binary.length; i += 1) {
     bytes[i] = binary.charCodeAt(i)
@@ -58,8 +64,31 @@ async function decompressDeflateRaw(input: Uint8Array): Promise<Uint8Array> {
   const copy = new Uint8Array(input.byteLength)
   copy.set(input)
   const stream = new Blob([copy]).stream().pipeThrough(new DecompressionStream('deflate-raw'))
-  const buffer = await new Response(stream).arrayBuffer()
-  return new Uint8Array(buffer)
+  const reader = stream.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value) continue
+      total += value.byteLength
+      if (total > MAX_DECOMPRESSED_BYTES) {
+        await reader.cancel()
+        throw new Error('Pairing payload exceeds maximum size')
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    out.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return out
 }
 
 function validatePayload(value: unknown): LocalPairingPayload {
@@ -129,16 +158,17 @@ export function extractPairingToken(rawInput: string): string | null {
     return trimmed
   }
 
-  if (trimmed.startsWith(HASH_PREFIX)) {
-    return decodeURIComponent(trimmed.slice(HASH_PREFIX.length)).trim()
-  }
-
   const hashIdx = trimmed.indexOf(HASH_PREFIX)
   if (hashIdx >= 0) {
     const fragment = trimmed.slice(hashIdx + HASH_PREFIX.length)
     const endIdx = fragment.search(/[\s&#]/)
     const rawToken = endIdx >= 0 ? fragment.slice(0, endIdx) : fragment
-    return decodeURIComponent(rawToken).trim()
+    try {
+      const decoded = decodeURIComponent(rawToken).trim()
+      return decoded || null
+    } catch {
+      return null
+    }
   }
 
   return null

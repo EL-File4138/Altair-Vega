@@ -46,6 +46,22 @@ pub trait PeerDatagramSink: fmt::Debug + Send + Sync + 'static {
     /// Sends a single datagram to `peer`, dropping on backpressure or missing/closed channel.
     fn send(&self, peer: EndpointId, datagram: &[u8]);
 
+    /// Sends a possibly segmented GSO payload to `peer`.
+    ///
+    /// Implementations can override this to amortize per-peer channel lookup across segments.
+    fn send_batch(&self, peer: EndpointId, contents: &[u8], segment_size: Option<usize>) {
+        if contents.is_empty() {
+            return;
+        }
+        let segment_size = segment_size.unwrap_or(contents.len());
+        if segment_size == 0 {
+            return;
+        }
+        for chunk in contents.chunks(segment_size) {
+            self.send(peer, chunk);
+        }
+    }
+
     /// Returns true if an open datagram channel is currently attached for `peer`.
     fn has_peer(&self, peer: EndpointId) -> bool;
 }
@@ -238,16 +254,7 @@ fn send_segments(
     contents: &[u8],
     segment_size: Option<usize>,
 ) {
-    if contents.is_empty() {
-        return;
-    }
-    let segment_size = segment_size.unwrap_or(contents.len());
-    if segment_size == 0 {
-        return;
-    }
-    for chunk in contents.chunks(segment_size) {
-        sink.send(peer, chunk);
-    }
+    sink.send_batch(peer, contents, segment_size);
 }
 
 impl<S: PeerDatagramSink> CustomSender for WebRtcSender<S> {
@@ -312,6 +319,10 @@ impl PathSelector for PreferWebRtcPathSelector {
 /// scaling `pacing_rate` gives the 2ms pacer bucket a ~6ms burst capacity matching browser timer
 /// wake granularity.
 const BROWSER_PACING_SCALE: u64 = 3;
+
+const fn scale_pacing_rate(rate: u64) -> u64 {
+    rate.saturating_mul(BROWSER_PACING_SCALE)
+}
 
 #[cfg(target_arch = "wasm32")]
 type ProtoInstant = n0_future::time::Instant;
@@ -422,9 +433,7 @@ impl noq_proto::congestion::Controller for BrowserBbr3 {
 
     fn metrics(&self) -> noq_proto::congestion::ControllerMetrics {
         let mut metrics = self.inner.metrics();
-        metrics.pacing_rate = metrics
-            .pacing_rate
-            .map(|rate| rate.saturating_mul(BROWSER_PACING_SCALE));
+        metrics.pacing_rate = metrics.pacing_rate.map(scale_pacing_rate);
         metrics
     }
 
@@ -521,10 +530,32 @@ pub mod wasm_bridge {
             });
         }
 
-        pub fn detach_channel(&self, peer: EndpointId) {
+        pub fn detach_channel(&self, peer: EndpointId, expected: Option<&RtcDataChannel>) {
             WASM_CHANNELS.with(|channels| {
-                channels.borrow_mut().remove(&(self.node_id, peer));
+                let mut guard = channels.borrow_mut();
+                if let Some(expected_channel) = expected {
+                    let matches = guard
+                        .get(&(self.node_id, peer))
+                        .is_some_and(|attached| attached.channel == *expected_channel);
+                    if !matches {
+                        return;
+                    }
+                }
+                guard.remove(&(self.node_id, peer));
             });
+        }
+
+        fn get_open_channel(&self, peer: EndpointId) -> Option<RtcDataChannel> {
+            let channel = WASM_CHANNELS.with(|channels| {
+                channels
+                    .borrow()
+                    .get(&(self.node_id, peer))
+                    .map(|attached| attached.channel.clone())
+            })?;
+            if channel.ready_state() != RtcDataChannelState::Open {
+                return None;
+            }
+            Some(channel)
         }
     }
 
@@ -545,41 +576,61 @@ pub mod wasm_bridge {
 
     impl PeerDatagramSink for WasmDataChannelSink {
         fn send(&self, peer: EndpointId, datagram: &[u8]) {
-            WASM_CHANNELS.with(|channels| {
-                let guard = channels.borrow();
-                let Some(attached) = guard.get(&(self.node_id, peer)) else {
-                    return;
-                };
-                if attached.channel.ready_state() != RtcDataChannelState::Open {
-                    return;
-                }
-                if attached.channel.buffered_amount() > MAX_DATACHANNEL_BUFFERED_AMOUNT {
+            let Some(channel) = self.get_open_channel(peer) else {
+                return;
+            };
+            let buffered = channel.buffered_amount();
+            if buffered > MAX_DATACHANNEL_BUFFERED_AMOUNT {
+                tracing::trace!(
+                    peer = %peer.fmt_short(),
+                    buffered,
+                    "dropping outbound webrtc datagram due to bufferedAmount cap"
+                );
+                return;
+            }
+            if let Err(err) = channel.send_with_u8_array(datagram) {
+                tracing::trace!(
+                    peer = %peer.fmt_short(),
+                    ?err,
+                    "webrtc data channel send failed"
+                );
+            }
+        }
+
+        fn send_batch(&self, peer: EndpointId, contents: &[u8], segment_size: Option<usize>) {
+            if contents.is_empty() {
+                return;
+            }
+            let segment_size = segment_size.unwrap_or(contents.len());
+            if segment_size == 0 {
+                return;
+            }
+            let Some(channel) = self.get_open_channel(peer) else {
+                return;
+            };
+            for chunk in contents.chunks(segment_size) {
+                let buffered = channel.buffered_amount();
+                if buffered > MAX_DATACHANNEL_BUFFERED_AMOUNT {
                     tracing::trace!(
                         peer = %peer.fmt_short(),
-                        buffered = attached.channel.buffered_amount(),
-                        "dropping outbound webrtc datagram due to bufferedAmount cap"
+                        buffered,
+                        "dropping remaining outbound webrtc batch due to bufferedAmount cap"
                     );
-                    return;
+                    break;
                 }
-                if let Err(err) = attached.channel.send_with_u8_array(datagram) {
+                if let Err(err) = channel.send_with_u8_array(chunk) {
                     tracing::trace!(
                         peer = %peer.fmt_short(),
                         ?err,
                         "webrtc data channel send failed"
                     );
+                    break;
                 }
-            });
+            }
         }
 
         fn has_peer(&self, peer: EndpointId) -> bool {
-            WASM_CHANNELS.with(|channels| {
-                channels
-                    .borrow()
-                    .get(&(self.node_id, peer))
-                    .is_some_and(|attached| {
-                        attached.channel.ready_state() == RtcDataChannelState::Open
-                    })
-            })
+            self.get_open_channel(peer).is_some()
         }
     }
 }
@@ -1004,5 +1055,79 @@ mod tests {
 
         ep_a.close().await;
         server.shutdown().await.expect("shutdown server");
+    }
+
+    #[test]
+    fn browser_bbr3_scales_pacing_rate_and_preserves_window() {
+        use noq_proto::congestion::{Bbr3Config, ControllerFactory};
+
+        assert_eq!(scale_pacing_rate(1_000), 1_000 * BROWSER_PACING_SCALE);
+        assert_eq!(scale_pacing_rate(u64::MAX), u64::MAX);
+
+        let now = std::time::Instant::now();
+        let mtu = 1200;
+        let plain = Arc::new(Bbr3Config::default()).build(now, mtu);
+        let browser = Arc::new(BrowserBbr3Config::default()).build(now, mtu);
+
+        assert_eq!(browser.initial_window(), plain.initial_window());
+        assert_eq!(browser.window(), plain.window());
+        assert_eq!(
+            browser.metrics().pacing_rate,
+            plain.metrics().pacing_rate.map(scale_pacing_rate)
+        );
+    }
+
+    #[test]
+    fn poll_recv_drops_oversized_and_drains_batches() {
+        let local = SecretKey::generate().public();
+        let remote = SecretKey::generate().public();
+        let transport = WebRtcTransport::new(
+            local,
+            Arc::new(InMemoryPeerSink {
+                local_id: local,
+                router: Arc::new(InMemoryRouter::default()),
+            }),
+        );
+        let mut endpoint = transport.bind().expect("bind transport");
+        let sender = transport.inbound_sender();
+
+        // Push oversized packet followed by two valid packets.
+        sender.push(remote, vec![0xAA; 64]);
+        sender.push(remote, b"first".to_vec());
+        sender.push(remote, b"second".to_vec());
+
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut b0 = [0u8; 16];
+        let mut b1 = [0u8; 16];
+        let mut b2 = [0u8; 16];
+        let mut bufs = [
+            io::IoSliceMut::new(&mut b0),
+            io::IoSliceMut::new(&mut b1),
+            io::IoSliceMut::new(&mut b2),
+        ];
+        let mut metas = [noq_udp::RecvMeta::default(); 3];
+        let mut infos = [
+            RecvInfo::new(peer_custom_addr(local), None),
+            RecvInfo::new(peer_custom_addr(local), None),
+            RecvInfo::new(peer_custom_addr(local), None),
+        ];
+
+        let ready = endpoint.poll_recv(&mut cx, &mut bufs, &mut metas, &mut infos);
+        match ready {
+            Poll::Ready(Ok(count)) => assert_eq!(count, 2),
+            other => panic!("expected Ready(Ok(2)), got {other:?}"),
+        }
+        assert_eq!(&bufs[0][..metas[0].len], b"first");
+        assert_eq!(metas[0].stride, 5);
+        assert_eq!(&bufs[1][..metas[1].len], b"second");
+        assert_eq!(metas[1].stride, 6);
+        let expected_info = RecvInfo::new(peer_custom_addr(remote), Some(peer_custom_addr(local)));
+        assert_eq!(format!("{:?}", infos[0]), format!("{expected_info:?}"));
+        assert_eq!(format!("{:?}", infos[1]), format!("{expected_info:?}"));
+
+        // Subsequent poll when empty must return Pending, never Ready(Ok(0)).
+        let empty = endpoint.poll_recv(&mut cx, &mut bufs, &mut metas, &mut infos);
+        assert!(matches!(empty, Poll::Pending));
     }
 }

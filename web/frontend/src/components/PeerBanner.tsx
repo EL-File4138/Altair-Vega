@@ -28,6 +28,7 @@ export default function PeerBanner() {
     if (endpointId.length <= 16) return endpointId
     return `${endpointId.slice(0, 8)}...${endpointId.slice(-6)}`
   }
+  const activePeerCount = () => state.peers.filter((peer) => !peer.left).length
 
   return (
     <section class="peer-banner card">
@@ -36,7 +37,7 @@ export default function PeerBanner() {
           <Users size={15} />
           Peers
         </div>
-        <span class="pill pill-neutral peer-banner-count">{state.peers.length}</span>
+        <span class="pill pill-neutral peer-banner-count">{activePeerCount()}</span>
       </div>
 
       <Show
@@ -47,11 +48,15 @@ export default function PeerBanner() {
           <For each={state.peers}>
             {(peer) => {
               const selected = () => peer.endpointId === state.selectedPeerId
+              const statusPill = () => (peer.left ? 'Left' : formatPathLabel(peer.path))
               return (
                 <button
                   type="button"
                   class="peer-list-item"
-                  classList={{ 'peer-list-item--selected': selected() }}
+                  classList={{
+                    'peer-list-item--selected': selected(),
+                    'peer-list-item--left': Boolean(peer.left),
+                  }}
                   role="option"
                   aria-selected={selected()}
                   onClick={() => selectPeer(peer.endpointId)}
@@ -66,18 +71,18 @@ export default function PeerBanner() {
                     when={selected()}
                     fallback={
                       <span class="pill pill-neutral peer-list-kind">
-                        {formatPathLabel(peer.path) ?? peerTypeLabel(peer.peerType, peer.label)}
+                        {statusPill() ?? peerTypeLabel(peer.peerType, peer.label)}
                       </span>
                     }
                   >
                     <span class="peer-list-trailing">
-                      <Show when={formatPathLabel(peer.path)}>
-                        {(pathLabel) => (
+                      <Show when={statusPill()}>
+                        {(label) => (
                           <span
                             class="pill pill-neutral peer-list-kind"
-                            title={peer.icePair ? `ICE: ${peer.icePair.local}/${peer.icePair.remote}` : undefined}
+                            title={!peer.left && peer.icePair ? `ICE: ${peer.icePair.local}/${peer.icePair.remote}` : undefined}
                           >
-                            {pathLabel()}
+                            {label()}
                           </span>
                         )}
                       </Show>

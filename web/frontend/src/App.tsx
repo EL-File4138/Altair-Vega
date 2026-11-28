@@ -10,7 +10,8 @@ import {
   setConnectionState,
   setRoomConnection,
   upsertPeer,
-  removePeer,
+  markPeerLeft,
+  reconcileRoomPeers,
   setReceivedFiles,
   upsertReceivedFile,
   addChatMessage,
@@ -19,10 +20,16 @@ import {
   addToast,
   setSidebarOpen,
 } from './lib/state'
-import { spawnNode, normalizeBrowserEvent, persistReceivedChunk, markReceivedFileCompleted } from './lib/wasm'
+import {
+  spawnNode,
+  normalizeBrowserEvent,
+  extractReceivedChunk,
+  persistReceivedChunkBatch,
+  markReceivedFileCompleted,
+} from './lib/wasm'
 import { connectRoom } from './lib/rendezvous'
 import { handleRelayPayload, requestResumeInfo } from './lib/resume'
-import { listReceivedFiles } from './lib/storage'
+import { listReceivedFiles, type StoreChunkInput } from './lib/storage'
 import { makeStorageKey, fullMissingRanges, generateId } from './lib/format'
 import { encodeMessageBody, type MessageRenderMode } from './lib/message-format'
 import { generate_short_code, normalize_short_code } from './lib/short-code'
@@ -43,14 +50,60 @@ import SidebarSettings from './components/SidebarSettings'
 import './App.css'
 import { diagnostic, recordDiagnostic, startDiagnostics, submitDiagnostics } from './lib/diagnostics'
 
+const FILE_CHUNK_SIZE_BYTES = 256 * 1024
+const CHUNK_BATCH_SIZE = 16
+const CHUNK_FLUSH_DELAY_MS = 16
+
+function rangeBytes(
+  ranges: Array<{ start: number; end: number }>,
+  sizeBytes: number,
+  chunkSizeBytes: number,
+): number {
+  let total = 0
+  for (const range of ranges) {
+    for (let idx = range.start; idx < range.end; idx += 1) {
+      const start = idx * chunkSizeBytes
+      if (start >= sizeBytes) break
+      total += Math.min(chunkSizeBytes, sizeBytes - start)
+    }
+  }
+  return total
+}
+
 export default function App() {
   let announceTimer = 0
   let backdropTimer = 0
+  let chunkFlushTimer = 0
   let stopDiagnostics: (() => void) | undefined
   const [renderSidebarBackdrop, setRenderSidebarBackdrop] = createSignal(state.sidebarOpen)
   const [chatDragDepth, setChatDragDepth] = createSignal(0)
   const [initialPairToken, setInitialPairToken] = createSignal<string | null>(null)
-  const receiveStartTimes = new Map<number, number>()
+  const receiveStartTimes = new Map<string, number>()
+  const receiveTransferredBytes = new Map<string, number>()
+  let pendingChunks: StoreChunkInput[] = []
+  let chunkFlushChain: Promise<void> = Promise.resolve()
+
+  const flushPendingChunks = (): Promise<void> => {
+    if (chunkFlushTimer) {
+      window.clearTimeout(chunkFlushTimer)
+      chunkFlushTimer = 0
+    }
+    if (pendingChunks.length === 0) {
+      return chunkFlushChain
+    }
+    const batch = pendingChunks
+    pendingChunks = []
+    const run = chunkFlushChain.then(async () => {
+      const files = await persistReceivedChunkBatch(batch)
+      for (const file of files) {
+        upsertReceivedFile(file)
+        updateFileInChat(file.storageKey, { bytesComplete: file.bytesComplete, completed: file.completed })
+      }
+    })
+    chunkFlushChain = run.catch(() => {})
+    return run
+  }
+
   const roomWebRtc = new RoomWebRtcManager(
     () => state.node,
     () => state.endpointId,
@@ -64,6 +117,9 @@ export default function App() {
       },
     },
   )
+
+  const selectedPeer = () => state.peers.find((peer) => peer.endpointId === state.selectedPeerId)
+  const canSendToSelectedPeer = () => Boolean(state.selectedPeerId) && !selectedPeer()?.left
 
   function resolvePeerPath(node: any, peerId: string): PeerPath {
     try {
@@ -116,12 +172,13 @@ export default function App() {
     stopDiagnostics?.()
     if (announceTimer) window.clearInterval(announceTimer)
     if (backdropTimer) window.clearTimeout(backdropTimer)
+    if (chunkFlushTimer) window.clearTimeout(chunkFlushTimer)
     roomWebRtc.closeAll()
     state.roomConnection?.close()
   })
 
   createEffect(() => {
-    if (state.pairingMode === 'webrtc-local') {
+    if (state.pairingMode === 'webrtc-local' || !state.roomConnection) {
       roomWebRtc.closeAll()
     }
   })
@@ -149,6 +206,8 @@ export default function App() {
     catch { addToast('error', 'Invalid code format'); return }
     saveCode(normalized)
     roomWebRtc.closeAll()
+    receiveStartTimes.clear()
+    receiveTransferredBytes.clear()
     clearPeers()
     clearChat()
     state.roomConnection?.close()
@@ -159,9 +218,16 @@ export default function App() {
     const conn = connectRoom(normalized, state.endpointId, {
       onOpen() { diagnostic('rendezvous', 'ok'); setConnectionState('connected'); addToast('success', `Joined room`) },
       onEvent(event: RendezvousEvent) { handleRendezvousEvent(event) },
-      onClose(_code, reason) { diagnostic('rendezvous', 'failed'); void submitDiagnostics('failure'); setConnectionState('fallback'); addToast('warning', reason ?? 'Room service disconnected, using local fallback') },
+      onClose(_code, reason) {
+        roomWebRtc.closeAll()
+        diagnostic('rendezvous', 'failed')
+        void submitDiagnostics('failure')
+        setConnectionState('fallback')
+        addToast('warning', reason ?? 'Room service disconnected, using local fallback')
+      },
       onError() { diagnostic('rendezvous', 'failed'); void submitDiagnostics('failure'); addToast('warning', 'Room service connection failed') },
       onReconnecting(_code, attempt, delayMs) {
+        roomWebRtc.closeAll()
         diagnostic('rendezvous', 'retry', attempt)
         setConnectionState('reconnecting')
         addToast('warning', `Reconnecting to room service (${attempt}) in ${Math.round(delayMs / 1000)}s`)
@@ -178,8 +244,7 @@ export default function App() {
   function handleRendezvousEvent(event: RendezvousEvent) {
     switch (event.type) {
       case 'snapshot':
-        clearPeers()
-        for (const peer of event.peers) upsertPeer(peer.endpointId, peer.connectedAt, peer.peerType, peer.label)
+        reconcileRoomPeers(event.peers)
         roomWebRtc.syncPeers(event.peers)
         break
       case 'peer-joined':
@@ -188,7 +253,7 @@ export default function App() {
         break
       case 'peer-left':
         roomWebRtc.handlePeerLeft(event.endpointId)
-        if (removePeer(event.endpointId)) addToast('info', 'Peer left')
+        if (markPeerLeft(event.endpointId)) addToast('info', 'Peer left')
         break
       case 'relay':
         if (isWebRtcSignalPayload(event.payload)) {
@@ -224,23 +289,45 @@ export default function App() {
       case 'sentMessage': break
       case 'receivedFileChunk': {
         if (state.pairingMode === 'webrtc-local') upsertPeer(event.endpointId, Date.now(), 'browser-web', 'Local peer')
-        if (!receiveStartTimes.has(event.transferId)) {
-          receiveStartTimes.set(event.transferId, performance.now())
+        const transferKey = `${event.endpointId}:${event.transferId}`
+        if (event.chunkIndex === 0 || !receiveStartTimes.has(transferKey)) {
+          receiveStartTimes.set(transferKey, performance.now())
+          if (event.chunkIndex === 0) {
+            receiveTransferredBytes.set(transferKey, 0)
+          }
         }
+        receiveTransferredBytes.set(
+          transferKey,
+          (receiveTransferredBytes.get(transferKey) ?? 0) + event.chunkBytes,
+        )
         const storageKey = makeStorageKey(event.endpointId, event.hashHex)
         if (event.chunkIndex === 0) {
           addChatMessage({ id: generateId(), direction: 'received', variant: 'file', peerEndpointId: event.endpointId, timestamp: Date.now(),
             fileTransfer: { name: event.name, sizeBytes: event.sizeBytes, bytesComplete: event.bytesComplete, hashHex: event.hashHex, mimeType: event.mimeType, completed: false, storageKey },
           })
+        } else {
+          updateFileInChat(storageKey, { bytesComplete: event.bytesComplete })
         }
-        const file = await persistReceivedChunk(event, node)
-        upsertReceivedFile(file)
-        updateFileInChat(file.storageKey, { bytesComplete: file.bytesComplete, completed: file.completed })
+        pendingChunks.push(extractReceivedChunk(event, node))
+        if (pendingChunks.length >= CHUNK_BATCH_SIZE) {
+          await flushPendingChunks()
+        } else if (!chunkFlushTimer) {
+          chunkFlushTimer = window.setTimeout(() => {
+            chunkFlushTimer = 0
+            void flushPendingChunks().catch((err) => {
+              addToast('error', `Failed to save received chunk: ${err instanceof Error ? err.message : String(err)}`)
+            })
+          }, CHUNK_FLUSH_DELAY_MS)
+        }
         break
       }
       case 'receivedFileCompleted': {
-        const startedAt = receiveStartTimes.get(event.transferId)
-        receiveStartTimes.delete(event.transferId)
+        await flushPendingChunks()
+        const transferKey = `${event.endpointId}:${event.transferId}`
+        const startedAt = receiveStartTimes.get(transferKey)
+        const transferredBytes = receiveTransferredBytes.get(transferKey)
+        receiveStartTimes.delete(transferKey)
+        receiveTransferredBytes.delete(transferKey)
         const durationMs = startedAt !== undefined ? Math.max(1, Math.round(performance.now() - startedAt)) : undefined
         const path = resolvePeerPath(node, event.endpointId)
         recordDiagnostic({
@@ -256,6 +343,7 @@ export default function App() {
           bytesComplete: file.sizeBytes,
           completed: true,
           ...(durationMs !== undefined ? { durationMs } : {}),
+          ...(transferredBytes !== undefined && transferredBytes > 0 ? { transferredBytes } : {}),
           path,
         })
         addToast('success', `Received ${event.name}`)
@@ -272,7 +360,7 @@ export default function App() {
   }
 
   async function handleSendMessage(text: string, mode: MessageRenderMode) {
-    if (!state.node || !state.selectedPeerId) return
+    if (!state.node || !canSendToSelectedPeer()) return
     const targetPeerId = state.selectedPeerId
     const body = encodeMessageBody(text, mode)
     diagnostic('transfer', 'start')
@@ -289,7 +377,7 @@ export default function App() {
   }
 
   async function handleSendFile(file: File) {
-    if (!state.node || !state.selectedPeerId) return
+    if (!state.node || !canSendToSelectedPeer()) return
     const targetPeerId = state.selectedPeerId
     diagnostic('transfer', 'start')
     try {
@@ -298,20 +386,27 @@ export default function App() {
       const hashHex = hash_bytes_hex(bytes)
       const storageKey = makeStorageKey(state.endpointId, hashHex)
       const mimeType = file.type || 'application/octet-stream'
-      const blobUrl = URL.createObjectURL(new Blob([bytes], { type: mimeType }))
+      const blobUrl = URL.createObjectURL(file)
       addChatMessage({ id: generateId(), direction: 'sent', variant: 'file', peerEndpointId: targetPeerId, timestamp: Date.now(),
         fileTransfer: { name: file.name, sizeBytes: bytes.byteLength, bytesComplete: 0, hashHex, mimeType, completed: bytes.byteLength === 0, storageKey, blobUrl },
       })
       const resume = await requestResumeInfo(state.roomConnection, state.endpointId, targetPeerId, {
-        storageKey, hashHex, sizeBytes: bytes.byteLength, chunkSizeBytes: 256 * 1024, name: file.name, mimeType,
+        storageKey, hashHex, sizeBytes: bytes.byteLength, chunkSizeBytes: FILE_CHUNK_SIZE_BYTES, name: file.name, mimeType,
       })
-      const missingRanges = resume?.missingRanges ?? fullMissingRanges(bytes.byteLength, 256 * 1024)
+      const missingRanges = resume?.missingRanges ?? fullMissingRanges(bytes.byteLength, FILE_CHUNK_SIZE_BYTES)
+      const transferredBytes = rangeBytes(missingRanges, bytes.byteLength, FILE_CHUNK_SIZE_BYTES)
       const startedAt = performance.now()
-      await state.node.send_file_with_ranges(targetPeerId, file.name, mimeType, bytes, missingRanges)
+      await state.node.send_file_with_ranges(targetPeerId, file.name, mimeType, bytes, missingRanges, hashHex)
       const durationMs = Math.max(1, Math.round(performance.now() - startedAt))
       const path = resolvePeerPath(state.node, targetPeerId)
       recordDiagnostic({ atMs: 0, stage: 'transfer', outcome: 'ok', path, durationMs })
-      updateFileInChat(storageKey, { bytesComplete: bytes.byteLength, completed: true, durationMs, path })
+      updateFileInChat(storageKey, {
+        bytesComplete: bytes.byteLength,
+        completed: true,
+        durationMs,
+        transferredBytes,
+        path,
+      })
     } catch (err) {
       diagnostic('transfer', 'failed')
       void submitDiagnostics('failure')
@@ -329,7 +424,7 @@ export default function App() {
   }
 
   const chatDropEnabled = (event: DragEvent) => {
-    return Boolean(state.selectedPeerId) && hasDraggedFiles(event) && !isComposerDragTarget(event)
+    return canSendToSelectedPeer() && hasDraggedFiles(event) && !isComposerDragTarget(event)
   }
 
   const handleChatDragEnter = (event: DragEvent) => {

@@ -21,13 +21,15 @@ export default function ComposeBar(props: ComposeBarProps) {
   let textareaRef: HTMLTextAreaElement | undefined
   let fileInputRef: HTMLInputElement | undefined
 
-  const canSend = () => Boolean(state.selectedPeerId) && (text().trim().length > 0 || attachedFile() !== null)
+  const selectedPeer = () => state.peers.find((peer) => peer.endpointId === state.selectedPeerId)
+  const selectedPeerLeft = () => Boolean(selectedPeer()?.left)
+  const canInteractWithPeer = () => Boolean(state.selectedPeerId) && !selectedPeerLeft()
+  const canSend = () => canInteractWithPeer() && (text().trim().length > 0 || attachedFile() !== null)
   const attachedIsImage = () => {
     const f = attachedFile()
     return f !== null && isImageMime(f.type)
   }
   const isDraggingFile = () => dragDepth() > 0
-  const selectedPeer = () => state.peers.find((peer) => peer.endpointId === state.selectedPeerId)
   const selectedPeerType = () => selectedPeer()?.peerType
   const modeSwitchDisabled = () => selectedPeerType() !== 'browser-web'
 
@@ -100,25 +102,25 @@ export default function ComposeBar(props: ComposeBarProps) {
   }
 
   const handleDragEnter = (event: DragEvent) => {
-    if (!state.selectedPeerId || !hasDraggedFiles(event)) return
+    if (!canInteractWithPeer() || !hasDraggedFiles(event)) return
     event.preventDefault()
     setDragDepth((value) => value + 1)
   }
 
   const handleDragOver = (event: DragEvent) => {
-    if (!state.selectedPeerId || !hasDraggedFiles(event)) return
+    if (!canInteractWithPeer() || !hasDraggedFiles(event)) return
     event.preventDefault()
     if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy'
   }
 
   const handleDragLeave = (event: DragEvent) => {
-    if (!state.selectedPeerId || !hasDraggedFiles(event)) return
+    if (!canInteractWithPeer() || !hasDraggedFiles(event)) return
     event.preventDefault()
     setDragDepth((value) => Math.max(0, value - 1))
   }
 
   const handleDrop = (event: DragEvent) => {
-    if (!state.selectedPeerId || !hasDraggedFiles(event)) return
+    if (!canInteractWithPeer() || !hasDraggedFiles(event)) return
     event.preventDefault()
     setDragDepth(0)
     const file = event.dataTransfer?.files?.[0]
@@ -156,16 +158,16 @@ export default function ComposeBar(props: ComposeBarProps) {
 
   return (
     <div
-      class={`compose-bar ${!state.selectedPeerId ? 'is-disabled' : ''} ${isDraggingFile() ? 'is-dragging-file' : ''}`}
+      class={`compose-bar ${!canInteractWithPeer() ? 'is-disabled' : ''} ${isDraggingFile() ? 'is-dragging-file' : ''}`}
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
     >
-      <Show when={!state.selectedPeerId}>
-        <div class="compose-bar-hint">Select a peer to start</div>
+      <Show when={!canInteractWithPeer()}>
+        <div class="compose-bar-hint">{selectedPeerLeft() ? 'Peer has left' : 'Select a peer to start'}</div>
       </Show>
-      <Show when={state.selectedPeerId && isDraggingFile()}>
+      <Show when={canInteractWithPeer() && isDraggingFile()}>
         <div class="compose-bar-hint compose-bar-drop-hint">Drop to attach file</div>
       </Show>
 
@@ -183,7 +185,7 @@ export default function ComposeBar(props: ComposeBarProps) {
           type="button"
           class="btn btn-subtle btn-icon compose-bar-attach"
           onClick={() => fileInputRef?.click()}
-          disabled={!state.selectedPeerId}
+          disabled={!canInteractWithPeer()}
           aria-label="Attach file"
         >
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -222,8 +224,14 @@ export default function ComposeBar(props: ComposeBarProps) {
               class="compose-bar-textarea"
               rows={1}
               value={text()}
-              placeholder={state.selectedPeerId ? 'Write a message' : 'Select a peer to start'}
-              disabled={!state.selectedPeerId}
+              placeholder={
+                !state.selectedPeerId
+                  ? 'Select a peer to start'
+                  : selectedPeerLeft()
+                    ? 'Peer has left'
+                    : 'Write a message'
+              }
+              disabled={!canInteractWithPeer()}
               onInput={(event) => setText(event.currentTarget.value)}
               onKeyDown={handleKeyDown}
               onPaste={handlePaste}
@@ -233,14 +241,16 @@ export default function ComposeBar(props: ComposeBarProps) {
               type="button"
               class="compose-bar-mode"
               onClick={cycleMessageMode}
-              disabled={!state.selectedPeerId || modeSwitchDisabled()}
+              disabled={!canInteractWithPeer() || modeSwitchDisabled()}
               aria-label={`Message mode: ${effectiveMessageMode()}`}
               title={
                 !state.selectedPeerId
                   ? 'Select a peer first'
-                  : modeSwitchDisabled()
-                    ? 'Formatting modes are browser-only'
-                    : `Message mode: ${messageMode()}`
+                  : selectedPeerLeft()
+                    ? 'Peer has left'
+                    : modeSwitchDisabled()
+                      ? 'Formatting modes are browser-only'
+                      : `Message mode: ${messageMode()}`
               }
             >
               <Show

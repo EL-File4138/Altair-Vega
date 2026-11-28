@@ -1,9 +1,10 @@
-import { Show, createEffect, createSignal, onCleanup } from 'solid-js'
+import { Show, createEffect, createMemo, createSignal, onCleanup } from 'solid-js'
 import qrcode from 'qrcode-generator'
 import { Camera, Check, CheckCircle2, Copy, Link2, QrCode, RefreshCcw, Wifi } from 'lucide-solid'
 
 import {
   addToast,
+  markPeerLeft,
   setConnectionState,
   setPeerTransport,
   state,
@@ -83,9 +84,9 @@ export default function LocalPairing(props: LocalPairingProps) {
   let consumedInitialToken = false
   let copiedTimer = 0
 
-  const offerUrl = () => (offerToken() ? buildPairingOfferUrl(offerToken()) : '')
-  const offerQrUrl = () => renderQrDataUrl(offerUrl())
-  const answerQrUrl = () => renderQrDataUrl(answerToken())
+  const offerUrl = createMemo(() => (offerToken() ? buildPairingOfferUrl(offerToken()) : ''))
+  const offerQrUrl = createMemo(() => renderQrDataUrl(offerUrl()))
+  const answerQrUrl = createMemo(() => renderQrDataUrl(answerToken()))
 
   const clearPendingSession = () => {
     if (pendingSession) {
@@ -112,18 +113,27 @@ export default function LocalPairing(props: LocalPairingProps) {
     icePair: IcePairSummary | null,
   ) => {
     const existing = activeSessions.get(peerEndpointId)
-    if (existing && existing !== session) {
-      existing.close()
-    }
     if (path === 'webrtc') {
+      if (existing && existing !== session) {
+        existing.close()
+      }
       activeSessions.set(peerEndpointId, session)
+    } else {
+      if (existing && existing !== session) {
+        // Keep the existing active WebRTC session rather than downgrading on a secondary failure.
+        if (pendingSession === session) {
+          pendingSession = null
+        }
+        return
+      }
+      activeSessions.delete(peerEndpointId)
     }
     if (pendingSession === session) {
       pendingSession = null
     }
 
     upsertPeer(peerEndpointId, Date.now(), 'browser-web', 'Local peer')
-    setPeerTransport(peerEndpointId, path, icePair ?? undefined)
+    setPeerTransport(peerEndpointId, path, icePair ?? null)
     setConnectionState(path === 'webrtc' ? 'connected' : 'fallback')
 
     if (path === 'webrtc') {
@@ -155,7 +165,11 @@ export default function LocalPairing(props: LocalPairingProps) {
       onClose(peerEndpointId) {
         if (peerEndpointId && activeSessions.get(peerEndpointId) === session) {
           activeSessions.delete(peerEndpointId)
-          setPeerTransport(peerEndpointId, canFallbackToRelay(peerEndpointId) ? 'relay' : 'unknown')
+          if (canFallbackToRelay(peerEndpointId)) {
+            setPeerTransport(peerEndpointId, 'relay', null)
+          } else {
+            markPeerLeft(peerEndpointId)
+          }
           addToast('warning', 'Local WebRTC link closed')
         }
       },
@@ -166,6 +180,7 @@ export default function LocalPairing(props: LocalPairingProps) {
         }
         setErrorMessage(reason)
         if (pendingSession === session) {
+          pendingSession = null
           setStep('idle')
         }
         addToast('error', reason)
@@ -182,17 +197,21 @@ export default function LocalPairing(props: LocalPairingProps) {
     setStatusMessage('Gathering local network candidates...')
     setStep('creating-offer')
 
+    let session: LocalWebRtcSession | null = null
     try {
-      const session = createTrackedSession()
+      session = createTrackedSession()
       pendingSession = session
       const payload = await session.createLocalOffer(state.endpointId)
+      if (pendingSession !== session) return
       const encoded = await encodePairingPayload(payload)
+      if (pendingSession !== session) return
       setOfferToken(encoded)
       setAnswerToken('')
       setPasteInput('')
       setStatusMessage(null)
       setStep('show-offer')
     } catch (err) {
+      if (session && pendingSession !== session) return
       clearPendingSession()
       setStep('idle')
       const message = err instanceof Error ? err.message : String(err)
@@ -208,6 +227,7 @@ export default function LocalPairing(props: LocalPairingProps) {
     setStatusMessage('Preparing local pairing answer...')
     setStep('creating-answer')
 
+    let session: LocalWebRtcSession | null = null
     try {
       const offer = await decodePairingPayload(rawValue)
       if (offer.t !== 'o') {
@@ -218,12 +238,14 @@ export default function LocalPairing(props: LocalPairingProps) {
       }
 
       clearPendingSession()
-      const session = createTrackedSession()
+      session = createTrackedSession()
       pendingSession = session
       if (offer.r) peersWithRelay.add(offer.e)
 
       const answer = await session.acceptLocalOffer(state.endpointId, offer)
+      if (pendingSession !== session) return
       const encodedAnswer = await encodePairingPayload(answer)
+      if (pendingSession !== session) return
       setAnswerToken(encodedAnswer)
       setOfferToken('')
       setPasteInput('')
@@ -232,11 +254,12 @@ export default function LocalPairing(props: LocalPairingProps) {
 
       if (isWebRtcBlocked() && canFallbackToRelay(offer.e)) {
         upsertPeer(offer.e, Date.now(), 'browser-web', 'Local peer')
-        setPeerTransport(offer.e, 'relay')
+        setPeerTransport(offer.e, 'relay', null)
         setConnectionState('fallback')
         setStatusMessage('WebRTC blocked (?webrtc=block). Relay peer registered; send answer to the first device.')
       }
     } catch (err) {
+      if (session && pendingSession !== session) return
       clearPendingSession()
       setStep('paste-offer')
       const message = err instanceof Error ? err.message : String(err)
@@ -246,7 +269,8 @@ export default function LocalPairing(props: LocalPairingProps) {
   }
 
   const handleApplyAnswer = async (rawValue: string) => {
-    if (!pendingSession) {
+    const session = pendingSession
+    if (!session) {
       setErrorMessage('Create an offer first before applying an answer')
       return
     }
@@ -257,6 +281,7 @@ export default function LocalPairing(props: LocalPairingProps) {
 
     try {
       const answer = await decodePairingPayload(rawValue)
+      if (pendingSession !== session) return
       if (answer.t !== 'a') {
         throw new Error('Expected a pairing answer code')
       }
@@ -264,8 +289,9 @@ export default function LocalPairing(props: LocalPairingProps) {
         throw new Error('Cannot pair with your own endpoint ID')
       }
       if (answer.r) peersWithRelay.add(answer.e)
-      await pendingSession.acceptLocalAnswer(answer)
+      await session.acceptLocalAnswer(answer)
     } catch (err) {
+      if (pendingSession !== session) return
       setStep('show-offer')
       const message = err instanceof Error ? err.message : String(err)
       setErrorMessage(message)

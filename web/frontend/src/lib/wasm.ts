@@ -1,7 +1,13 @@
 import type { WasmBrowserNode } from 'altair-vega-browser'
 import type { BrowserEvent, RawBrowserEvent, PersistedReceivedFile } from './types'
 import { makeStorageKey } from './format'
-import { loadReceivedFileManifest, storeReceivedChunkAtomic, storeReceivedManifest } from './storage'
+import {
+  loadReceivedFileManifest,
+  storeReceivedChunkAtomic,
+  storeReceivedChunksBatch,
+  storeReceivedManifest,
+  type StoreChunkInput,
+} from './storage'
 
 export async function spawnNode(): Promise<WasmBrowserNode> {
   const { WasmBrowserNode } = await import('altair-vega-browser')
@@ -71,15 +77,24 @@ export function normalizeBrowserEvent(event: RawBrowserEvent): BrowserEvent {
   }
 }
 
-export async function persistReceivedChunk(
+function ownedArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  if (
+    bytes.buffer instanceof ArrayBuffer
+    && bytes.byteOffset === 0
+    && bytes.byteLength === bytes.buffer.byteLength
+  ) {
+    return bytes.buffer
+  }
+  return bytes.slice().buffer
+}
+
+export function extractReceivedChunk(
   event: Extract<BrowserEvent, { type: 'receivedFileChunk' }>,
   node: WasmBrowserNode,
-): Promise<PersistedReceivedFile> {
+): StoreChunkInput {
   const bytes = node.take_received_chunk(BigInt(event.transferId), BigInt(event.chunkIndex))
-  const stableBytes = bytes.slice()
-  const storageKey = makeStorageKey(event.endpointId, event.hashHex)
-  return storeReceivedChunkAtomic({
-    storageKey,
+  return {
+    storageKey: makeStorageKey(event.endpointId, event.hashHex),
     transferId: event.transferId,
     endpointId: event.endpointId,
     name: event.name,
@@ -89,8 +104,21 @@ export async function persistReceivedChunk(
     chunkBytes: event.chunkBytes,
     hashHex: event.hashHex,
     mimeType: event.mimeType,
-    bytes: stableBytes.buffer,
-  })
+    bytes: ownedArrayBuffer(bytes),
+  }
+}
+
+export async function persistReceivedChunkBatch(
+  chunks: StoreChunkInput[],
+): Promise<PersistedReceivedFile[]> {
+  return storeReceivedChunksBatch(chunks)
+}
+
+export async function persistReceivedChunk(
+  event: Extract<BrowserEvent, { type: 'receivedFileChunk' }>,
+  node: WasmBrowserNode,
+): Promise<PersistedReceivedFile> {
+  return storeReceivedChunkAtomic(extractReceivedChunk(event, node))
 }
 
 export async function markReceivedFileCompleted(

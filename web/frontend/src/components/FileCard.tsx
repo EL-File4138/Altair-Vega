@@ -33,7 +33,8 @@ export default function FileCard(props: FileCardProps) {
   const completionSummary = () => {
     const durationMs = ft().durationMs
     if (!isCompleted() || !durationMs || durationMs <= 0) return null
-    const rate = formatThroughput(ft().sizeBytes, durationMs)
+    const measuredBytes = ft().transferredBytes ?? ft().sizeBytes
+    const rate = measuredBytes > 0 ? formatThroughput(measuredBytes, durationMs) : null
     const elapsed = formatDuration(durationMs)
     return rate ? `${rate} · ${elapsed}` : elapsed
   }

@@ -52,6 +52,9 @@ export default function QrScanner(props: QrScannerProps) {
       for (const track of stream.getTracks()) track.stop()
       stream = null
     }
+    if (videoRef) {
+      videoRef.srcObject = null
+    }
   }
 
   onMount(async () => {
@@ -66,17 +69,19 @@ export default function QrScanner(props: QrScannerProps) {
         video: { facingMode: { ideal: 'environment' } },
         audio: false,
       })
-      if (stopped) {
+      if (stopped || !videoRef) {
         for (const track of media.getTracks()) track.stop()
+        if (!stopped) setStarting(false)
         return
       }
       stream = media
-      if (!videoRef) return
       videoRef.srcObject = media
       await videoRef.play()
+      if (stopped) return
       setStarting(false)
 
       const nativeDetector = await createNativeDetector()
+      if (stopped) return
       const canvas = document.createElement('canvas')
       const ctx = canvas.getContext('2d', { willReadFrequently: true })
       let lastScan = 0

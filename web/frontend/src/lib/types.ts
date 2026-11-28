@@ -133,6 +133,7 @@ export type Peer = {
   label?: string
   path?: PeerPath
   icePair?: IcePairSummary
+  left?: boolean
 }
 
 export type ReceivedFile = {
@@ -178,6 +179,7 @@ export type ChatMessage = {
     storageKey: string
     blobUrl?: string
     durationMs?: number
+    transferredBytes?: number
     path?: PeerPath
   }
 }

@@ -27,6 +27,7 @@ export type IcePairSummary = {
 
 export const DATA_CHANNEL_LABEL = 'iroh-webrtc'
 const DEFAULT_GATHER_TIMEOUT_MS = 2500
+const DISCONNECTED_GRACE_MS = 4500
 const DEFAULT_STUN_URLS = [
   'stun:stun.cloudflare.com:3478',
   'stun:stun.l.google.com:19302',
@@ -169,6 +170,7 @@ export class LocalWebRtcSession {
   private closed = false
   private openedOnce = false
   private connectTimer = 0
+  private disconnectTimer = 0
   private node: WasmBrowserNode
   private callbacks: WebRtcSessionCallbacks
 
@@ -191,6 +193,53 @@ export class LocalWebRtcSession {
     this.callbacks.onStateChange?.(next)
   }
 
+  private clearTimers() {
+    if (this.connectTimer) {
+      window.clearTimeout(this.connectTimer)
+      this.connectTimer = 0
+    }
+    if (this.disconnectTimer) {
+      window.clearTimeout(this.disconnectTimer)
+      this.disconnectTimer = 0
+    }
+  }
+
+  private detachChannel(channel: RTCDataChannel | null = this.dc) {
+    if (!this.remoteEndpointId || !channel) return
+    try {
+      this.node.detach_webrtc_channel(this.remoteEndpointId, channel)
+    } catch {
+      // Ignore detach failures during teardown.
+    }
+  }
+
+  private releaseHandles() {
+    const dc = this.dc
+    const pc = this.pc
+    this.dc = null
+    this.pc = null
+    this.detachChannel(dc)
+    try {
+      dc?.close()
+    } catch {
+      // Ignore DataChannel close errors.
+    }
+    try {
+      pc?.close()
+    } catch {
+      // Ignore RTCPeerConnection close errors.
+    }
+  }
+
+  private handleUnexpectedClose() {
+    if (this.closed) return
+    this.closed = true
+    this.clearTimers()
+    this.releaseHandles()
+    this.setState('closed')
+    this.callbacks.onClose?.(this.remoteEndpointId)
+  }
+
   private registerPeerMetadata(payload: LocalPairingPayload) {
     this.remoteEndpointId = payload.e
     if (payload.r) {
@@ -207,7 +256,7 @@ export class LocalWebRtcSession {
     channel.binaryType = 'arraybuffer'
 
     const handleOpen = async () => {
-      if (this.closed || !this.remoteEndpointId || !this.pc) return
+      if (this.closed || this.state === 'failed' || !this.remoteEndpointId || !this.pc) return
       if (this.connectTimer) {
         window.clearTimeout(this.connectTimer)
         this.connectTimer = 0
@@ -220,6 +269,7 @@ export class LocalWebRtcSession {
       }
       this.openedOnce = true
       const icePair = await inspectSelectedIcePair(this.pc)
+      if (this.closed || !this.remoteEndpointId) return
       recordDiagnostic({
         atMs: 0,
         stage: 'webrtc',
@@ -241,16 +291,11 @@ export class LocalWebRtcSession {
 
     channel.addEventListener('close', () => {
       if (this.closed) return
-      if (this.remoteEndpointId) {
-        try {
-          this.node.detach_webrtc_channel(this.remoteEndpointId)
-        } catch {
-          // Ignore detach failures during teardown.
-        }
-      }
+      this.detachChannel(channel)
       if (this.openedOnce) {
-        this.setState('closed')
-        this.callbacks.onClose?.(this.remoteEndpointId)
+        this.handleUnexpectedClose()
+      } else {
+        this.handleFailure('WebRTC DataChannel closed before opening')
       }
     })
 
@@ -267,11 +312,22 @@ export class LocalWebRtcSession {
       const ice = pc.iceConnectionState
       if (ice === 'failed') {
         this.handleFailure('WebRTC ICE connection failed')
+      } else if (ice === 'connected' || ice === 'completed') {
+        if (this.disconnectTimer) {
+          window.clearTimeout(this.disconnectTimer)
+          this.disconnectTimer = 0
+        }
       } else if (ice === 'disconnected' && this.openedOnce) {
-        // Allow transient ICE hiccups before tearing down; Iroh handles packet loss.
+        if (!this.disconnectTimer) {
+          this.disconnectTimer = window.setTimeout(() => {
+            this.disconnectTimer = 0
+            if (!this.closed && pc.iceConnectionState === 'disconnected') {
+              this.handleUnexpectedClose()
+            }
+          }, DISCONNECTED_GRACE_MS)
+        }
       } else if (ice === 'closed' && this.openedOnce) {
-        this.setState('closed')
-        this.callbacks.onClose?.(this.remoteEndpointId)
+        this.handleUnexpectedClose()
       }
     })
     pc.addEventListener('connectionstatechange', () => {
@@ -284,17 +340,9 @@ export class LocalWebRtcSession {
 
   private handleFailure(reason: string) {
     if (this.closed || this.state === 'failed') return
-    if (this.connectTimer) {
-      window.clearTimeout(this.connectTimer)
-      this.connectTimer = 0
-    }
-    if (this.remoteEndpointId) {
-      try {
-        this.node.detach_webrtc_channel(this.remoteEndpointId)
-      } catch {
-        // Ignore detach error on failure cleanup.
-      }
-    }
+    this.closed = true
+    this.clearTimers()
+    this.releaseHandles()
     recordDiagnostic({
       atMs: 0,
       stage: 'webrtc',
@@ -320,8 +368,11 @@ export class LocalWebRtcSession {
     this.wireDataChannel(dc)
 
     const offer = await pc.createOffer()
+    if (this.closed) throw new Error('Pairing cancelled')
     await pc.setLocalDescription(offer)
+    if (this.closed) throw new Error('Pairing cancelled')
     await waitForIceGathering(pc)
+    if (this.closed) throw new Error('Pairing cancelled')
 
     const localDesc = pc.localDescription
     if (!localDesc?.sdp) {
@@ -343,12 +394,13 @@ export class LocalWebRtcSession {
     if (answer.t !== 'a') {
       throw new Error('Expected a pairing answer, got an offer')
     }
-    if (!this.pc) {
+    if (this.closed || !this.pc) {
       throw new Error('Create a local offer before applying an answer')
     }
     this.registerPeerMetadata(answer)
     this.setState('connecting')
     await this.pc.setRemoteDescription({ type: 'answer', sdp: answer.s })
+    if (this.closed) return
     if (this.connectTimer) window.clearTimeout(this.connectTimer)
     this.connectTimer = window.setTimeout(() => {
       this.connectTimer = 0
@@ -379,9 +431,13 @@ export class LocalWebRtcSession {
     })
 
     await pc.setRemoteDescription({ type: 'offer', sdp: offer.s })
+    if (this.closed) throw new Error('Pairing cancelled')
     const answer = await pc.createAnswer()
+    if (this.closed) throw new Error('Pairing cancelled')
     await pc.setLocalDescription(answer)
+    if (this.closed) throw new Error('Pairing cancelled')
     await waitForIceGathering(pc)
+    if (this.closed) throw new Error('Pairing cancelled')
 
     const localDesc = pc.localDescription
     if (!localDesc?.sdp) {
@@ -402,29 +458,8 @@ export class LocalWebRtcSession {
   close() {
     if (this.closed) return
     this.closed = true
-    if (this.connectTimer) {
-      window.clearTimeout(this.connectTimer)
-      this.connectTimer = 0
-    }
-    if (this.remoteEndpointId) {
-      try {
-        this.node.detach_webrtc_channel(this.remoteEndpointId)
-      } catch {
-        // Ignore teardown detach errors.
-      }
-    }
-    try {
-      this.dc?.close()
-    } catch {
-      // Ignore DataChannel close errors.
-    }
-    try {
-      this.pc?.close()
-    } catch {
-      // Ignore RTCPeerConnection close errors.
-    }
-    this.dc = null
-    this.pc = null
+    this.clearTimers()
+    this.releaseHandles()
     this.setState('closed')
   }
 }
@@ -448,6 +483,7 @@ type RoomPeerSession = {
   pendingLocalCandidates: Array<WebRtcIceCandidatePayload | null>
   pendingRemoteCandidates: Array<WebRtcIceCandidatePayload | null>
   connectTimer: number
+  disconnectTimer: number
 }
 
 export class RoomWebRtcManager {
@@ -588,6 +624,7 @@ export class RoomWebRtcManager {
       pendingLocalCandidates: [],
       pendingRemoteCandidates: [],
       connectTimer: 0,
+      disconnectTimer: 0,
     }
     this.sessions.set(peerEndpointId, session)
 
@@ -610,6 +647,21 @@ export class RoomWebRtcManager {
       const ice = pc.iceConnectionState
       if (ice === 'failed') {
         this.failSession(session)
+      } else if (ice === 'connected' || ice === 'completed') {
+        if (session.disconnectTimer) {
+          window.clearTimeout(session.disconnectTimer)
+          session.disconnectTimer = 0
+        }
+      } else if (ice === 'disconnected' && session.openedOnce) {
+        if (!session.disconnectTimer) {
+          session.disconnectTimer = window.setTimeout(() => {
+            session.disconnectTimer = 0
+            if (this.isCurrent(session) && pc.iceConnectionState === 'disconnected') {
+              this.closePeer(peerEndpointId, true)
+              this.callbacks.onPeerFallback?.(peerEndpointId)
+            }
+          }, DISCONNECTED_GRACE_MS)
+        }
       } else if (ice === 'closed' && session.openedOnce) {
         this.closePeer(peerEndpointId, false)
         this.callbacks.onPeerFallback?.(peerEndpointId)
@@ -668,10 +720,12 @@ export class RoomWebRtcManager {
 
     channel.addEventListener('close', () => {
       if (!this.isCurrent(session)) return
-      this.detachPeerChannel(session.peerEndpointId)
+      this.detachPeerChannel(session.peerEndpointId, channel)
       if (session.openedOnce) {
         this.closePeer(session.peerEndpointId, false)
         this.callbacks.onPeerFallback?.(session.peerEndpointId)
+      } else {
+        this.failSession(session)
       }
     })
 
@@ -893,11 +947,11 @@ export class RoomWebRtcManager {
     }
   }
 
-  private detachPeerChannel(peerEndpointId: string) {
+  private detachPeerChannel(peerEndpointId: string, channel?: RTCDataChannel | null) {
     const node = this.getNode()
-    if (!node) return
+    if (!node || !channel) return
     try {
-      node.detach_webrtc_channel(peerEndpointId)
+      node.detach_webrtc_channel(peerEndpointId, channel)
     } catch {
       // Ignore detach failures during cleanup.
     }
@@ -906,7 +960,8 @@ export class RoomWebRtcManager {
   private failSession(session: RoomPeerSession) {
     if (!this.isCurrent(session) || session.state === 'failed') return
     session.state = 'failed'
-    this.disposeSession(session, false)
+    this.sessions.delete(session.peerEndpointId)
+    this.disposeSession(session, true)
     recordDiagnostic({
       atMs: 0,
       stage: 'webrtc',
@@ -929,15 +984,21 @@ export class RoomWebRtcManager {
       window.clearTimeout(session.connectTimer)
       session.connectTimer = 0
     }
+    if (session.disconnectTimer) {
+      window.clearTimeout(session.disconnectTimer)
+      session.disconnectTimer = 0
+    }
     if (sendCloseSignal && session.descriptionSent) {
       this.sendSignal(session.peerEndpointId, {
         type: 'webrtc-close',
         sessionId: session.sessionId,
       })
     }
-    this.detachPeerChannel(session.peerEndpointId)
+    const dc = session.dc
+    session.dc = null
+    this.detachPeerChannel(session.peerEndpointId, dc)
     try {
-      session.dc?.close()
+      dc?.close()
     } catch {
       // Ignore DataChannel close errors.
     }
@@ -946,6 +1007,5 @@ export class RoomWebRtcManager {
     } catch {
       // Ignore RTCPeerConnection close errors.
     }
-    session.dc = null
   }
 }

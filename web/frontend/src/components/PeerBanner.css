@@ -85,6 +85,14 @@
   background: color-mix(in srgb, var(--color-accent) 18%, var(--color-surface));
 }
 
+.peer-list-item--left .peer-list-name {
+  color: var(--color-text-secondary);
+}
+
+.peer-list-item--left .peer-avatar {
+  opacity: 0.6;
+}
+
 .peer-list-info {
   display: flex;
   align-items: center;

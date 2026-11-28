@@ -8,11 +8,26 @@ const RECEIVED_FILE_CHUNK_STORE = 'received-file-chunks'
 
 let cachedDbPromise: Promise<IDBDatabase> | null = null
 
+export type StoreChunkInput = {
+  storageKey: string
+  transferId: number
+  endpointId: string
+  name: string
+  sizeBytes: number
+  chunkSizeBytes: number
+  chunkIndex: number
+  chunkBytes: number
+  hashHex: string
+  mimeType: string
+  bytes: ArrayBuffer
+}
+
 function openStorage(): Promise<IDBDatabase> {
   if (cachedDbPromise) {
     return cachedDbPromise
   }
   const promise = new Promise<IDBDatabase>((resolve, reject) => {
+    let settled = false
     const request = indexedDB.open(STORAGE_DB_NAME, STORAGE_DB_VERSION)
     request.onupgradeneeded = () => {
       const db = request.result
@@ -27,15 +42,26 @@ function openStorage(): Promise<IDBDatabase> {
       }
     }
     request.onerror = () => {
-      cachedDbPromise = null
-      reject(request.error ?? new Error('failed to open IndexedDB'))
+      if (cachedDbPromise === promise) cachedDbPromise = null
+      if (!settled) {
+        settled = true
+        reject(request.error ?? new Error('failed to open IndexedDB'))
+      }
     }
     request.onblocked = () => {
-      cachedDbPromise = null
-      reject(new Error('IndexedDB open blocked'))
+      if (cachedDbPromise === promise) cachedDbPromise = null
+      if (!settled) {
+        settled = true
+        reject(new Error('IndexedDB open blocked'))
+      }
     }
     request.onsuccess = () => {
       const db = request.result
+      if (settled) {
+        db.close()
+        return
+      }
+      settled = true
       db.onclose = () => {
         if (cachedDbPromise === promise) cachedDbPromise = null
       }
@@ -48,6 +74,26 @@ function openStorage(): Promise<IDBDatabase> {
   })
   cachedDbPromise = promise
   return promise
+}
+
+async function openTransaction(
+  storeNames: string | string[],
+  mode: IDBTransactionMode,
+  options?: IDBTransactionOptions,
+): Promise<IDBTransaction> {
+  const db = await openStorage()
+  try {
+    return options ? db.transaction(storeNames, mode, options) : db.transaction(storeNames, mode)
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'InvalidStateError') {
+      cachedDbPromise = null
+      const reopened = await openStorage()
+      return options
+        ? reopened.transaction(storeNames, mode, options)
+        : reopened.transaction(storeNames, mode)
+    }
+    throw err
+  }
 }
 
 function requestToPromise<T>(request: IDBRequest<T>): Promise<T> {
@@ -66,8 +112,7 @@ function transactionDone(tx: IDBTransaction): Promise<void> {
 }
 
 export async function listReceivedFiles(): Promise<PersistedReceivedFile[]> {
-  const db = await openStorage()
-  const tx = db.transaction(RECEIVED_FILE_STORE, 'readonly')
+  const tx = await openTransaction(RECEIVED_FILE_STORE, 'readonly')
   const store = tx.objectStore(RECEIVED_FILE_STORE)
   const rows = await requestToPromise<PersistedReceivedFile[]>(store.getAll())
   await transactionDone(tx)
@@ -75,8 +120,7 @@ export async function listReceivedFiles(): Promise<PersistedReceivedFile[]> {
 }
 
 export async function loadReceivedFileManifest(storageKey: string): Promise<PersistedReceivedFile | null> {
-  const db = await openStorage()
-  const tx = db.transaction(RECEIVED_FILE_STORE, 'readonly')
+  const tx = await openTransaction(RECEIVED_FILE_STORE, 'readonly')
   const store = tx.objectStore(RECEIVED_FILE_STORE)
   const row = await requestToPromise<PersistedReceivedFile | undefined>(store.get(storageKey))
   await transactionDone(tx)
@@ -84,8 +128,7 @@ export async function loadReceivedFileManifest(storageKey: string): Promise<Pers
 }
 
 export async function storeReceivedManifest(record: PersistedReceivedFile): Promise<void> {
-  const db = await openStorage()
-  const tx = db.transaction(RECEIVED_FILE_STORE, 'readwrite')
+  const tx = await openTransaction(RECEIVED_FILE_STORE, 'readwrite')
   tx.objectStore(RECEIVED_FILE_STORE).put(record)
   await transactionDone(tx)
 }
@@ -94,95 +137,110 @@ export async function storeReceivedChunk(
   record: PersistedReceivedFile,
   chunk: PersistedReceivedFileChunk,
 ): Promise<void> {
-  const db = await openStorage()
-  const tx = db.transaction([RECEIVED_FILE_STORE, RECEIVED_FILE_CHUNK_STORE], 'readwrite')
+  const tx = await openTransaction([RECEIVED_FILE_STORE, RECEIVED_FILE_CHUNK_STORE], 'readwrite')
   tx.objectStore(RECEIVED_FILE_STORE).put(record)
   tx.objectStore(RECEIVED_FILE_CHUNK_STORE).put(chunk)
   await transactionDone(tx)
 }
 
-export async function storeReceivedChunkAtomic(input: {
-  storageKey: string
-  transferId: number
-  endpointId: string
-  name: string
-  sizeBytes: number
-  chunkSizeBytes: number
-  chunkIndex: number
-  chunkBytes: number
-  hashHex: string
-  mimeType: string
-  bytes: ArrayBuffer
-}): Promise<PersistedReceivedFile> {
-  const db = await openStorage()
-  const chunkKey = makeChunkKey(input.storageKey, input.chunkIndex)
-  return new Promise<PersistedReceivedFile>((resolve, reject) => {
-    const tx = db.transaction([RECEIVED_FILE_STORE, RECEIVED_FILE_CHUNK_STORE], 'readwrite', {
-      durability: 'relaxed',
-    })
+export async function storeReceivedChunksBatch(
+  inputs: StoreChunkInput[],
+): Promise<PersistedReceivedFile[]> {
+  if (inputs.length === 0) return []
+  const tx = await openTransaction([RECEIVED_FILE_STORE, RECEIVED_FILE_CHUNK_STORE], 'readwrite', {
+    durability: 'relaxed',
+  })
+
+  return new Promise<PersistedReceivedFile[]>((resolve, reject) => {
     const manifestStore = tx.objectStore(RECEIVED_FILE_STORE)
     const chunkStore = tx.objectStore(RECEIVED_FILE_CHUNK_STORE)
 
-    let existingManifest: PersistedReceivedFile | undefined
-    let hasExistingChunk = false
+    const uniqueKeys = Array.from(new Set(inputs.map((item) => item.storageKey)))
+    const existingManifests = new Map<string, PersistedReceivedFile | undefined>()
+    const existingChunks = new Map<string, boolean>()
+    const chunkKeys = inputs.map((item) => makeChunkKey(item.storageKey, item.chunkIndex))
+    const uniqueChunkKeys = Array.from(new Set(chunkKeys))
+
+    const totalReads = uniqueKeys.length + uniqueChunkKeys.length
     let readsDone = 0
-    let savedRecord: PersistedReceivedFile | null = null
+    const savedRecords = new Map<string, PersistedReceivedFile>()
 
     const maybeWrite = () => {
       readsDone += 1
-      if (readsDone < 2) return
-      const bytesComplete = (existingManifest?.bytesComplete ?? 0) + (hasExistingChunk ? 0 : input.chunkBytes)
-      const record: PersistedReceivedFile = {
-        storageKey: input.storageKey,
-        transferId: input.transferId,
-        endpointId: input.endpointId,
-        name: input.name,
-        sizeBytes: input.sizeBytes,
-        bytesComplete,
-        chunkSizeBytes: input.chunkSizeBytes,
-        hashHex: input.hashHex,
-        mimeType: input.mimeType,
-        storedAt: existingManifest?.storedAt ?? Date.now(),
-        completed: bytesComplete >= input.sizeBytes,
+      if (readsDone < totalReads) return
+
+      const seenInBatch = new Set<string>()
+      const now = Date.now()
+      for (let i = 0; i < inputs.length; i += 1) {
+        const input = inputs[i]
+        const chunkKey = chunkKeys[i]
+        const current = savedRecords.get(input.storageKey) ?? existingManifests.get(input.storageKey)
+        const alreadyStored = existingChunks.get(chunkKey) === true || seenInBatch.has(chunkKey)
+        seenInBatch.add(chunkKey)
+
+        const bytesComplete = (current?.bytesComplete ?? 0) + (alreadyStored ? 0 : input.chunkBytes)
+        const record: PersistedReceivedFile = {
+          storageKey: input.storageKey,
+          transferId: input.transferId,
+          endpointId: input.endpointId,
+          name: input.name,
+          sizeBytes: input.sizeBytes,
+          bytesComplete,
+          chunkSizeBytes: input.chunkSizeBytes,
+          hashHex: input.hashHex,
+          mimeType: input.mimeType,
+          storedAt: current?.storedAt ?? now,
+          completed: bytesComplete >= input.sizeBytes,
+        }
+        const chunk: PersistedReceivedFileChunk = {
+          chunkKey,
+          storageKey: input.storageKey,
+          chunkIndex: input.chunkIndex,
+          chunkBytes: input.chunkBytes,
+          bytes: input.bytes,
+        }
+        savedRecords.set(input.storageKey, record)
+        chunkStore.put(chunk)
       }
-      const chunk: PersistedReceivedFileChunk = {
-        chunkKey,
-        storageKey: input.storageKey,
-        chunkIndex: input.chunkIndex,
-        chunkBytes: input.chunkBytes,
-        bytes: input.bytes,
+
+      for (const record of savedRecords.values()) {
+        manifestStore.put(record)
       }
-      savedRecord = record
-      manifestStore.put(record)
-      chunkStore.put(chunk)
     }
 
-    const manifestReq = manifestStore.get(input.storageKey)
-    manifestReq.onsuccess = () => {
-      existingManifest = manifestReq.result as PersistedReceivedFile | undefined
-      maybeWrite()
-    }
-    const chunkReq = chunkStore.getKey(chunkKey)
-    chunkReq.onsuccess = () => {
-      hasExistingChunk = chunkReq.result !== undefined
-      maybeWrite()
-    }
-
-    tx.oncomplete = () => {
-      if (savedRecord) {
-        resolve(savedRecord)
-      } else {
-        reject(new Error('IndexedDB chunk write completed without record'))
+    for (const storageKey of uniqueKeys) {
+      const req = manifestStore.get(storageKey)
+      req.onsuccess = () => {
+        existingManifests.set(storageKey, req.result as PersistedReceivedFile | undefined)
+        maybeWrite()
       }
     }
+    for (const chunkKey of uniqueChunkKeys) {
+      const req = chunkStore.getKey(chunkKey)
+      req.onsuccess = () => {
+        existingChunks.set(chunkKey, req.result !== undefined)
+        maybeWrite()
+      }
+    }
+
+    tx.oncomplete = () => resolve(Array.from(savedRecords.values()))
     tx.onerror = () => reject(tx.error ?? new Error('IndexedDB transaction failed'))
     tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'))
   })
 }
 
+export async function storeReceivedChunkAtomic(
+  input: StoreChunkInput,
+): Promise<PersistedReceivedFile> {
+  const [record] = await storeReceivedChunksBatch([input])
+  if (!record) {
+    throw new Error('IndexedDB chunk write completed without record')
+  }
+  return record
+}
+
 export async function loadReceivedFileChunks(storageKey: string): Promise<PersistedReceivedFileChunk[]> {
-  const db = await openStorage()
-  const tx = db.transaction(RECEIVED_FILE_CHUNK_STORE, 'readonly')
+  const tx = await openTransaction(RECEIVED_FILE_CHUNK_STORE, 'readonly')
   const store = tx.objectStore(RECEIVED_FILE_CHUNK_STORE)
   const index = store.index('storageKey')
   const rows = await requestToPromise<PersistedReceivedFileChunk[]>(index.getAll(storageKey))
@@ -194,8 +252,7 @@ export async function loadReceivedChunk(
   storageKey: string,
   chunkIndex: number,
 ): Promise<PersistedReceivedFileChunk | null> {
-  const db = await openStorage()
-  const tx = db.transaction(RECEIVED_FILE_CHUNK_STORE, 'readonly')
+  const tx = await openTransaction(RECEIVED_FILE_CHUNK_STORE, 'readonly')
   const store = tx.objectStore(RECEIVED_FILE_CHUNK_STORE)
   const row = await requestToPromise<PersistedReceivedFileChunk | undefined>(
     store.get(makeChunkKey(storageKey, chunkIndex)),
@@ -205,8 +262,7 @@ export async function loadReceivedChunk(
 }
 
 export async function deleteReceivedFile(storageKey: string): Promise<void> {
-  const db = await openStorage()
-  const tx = db.transaction([RECEIVED_FILE_STORE, RECEIVED_FILE_CHUNK_STORE], 'readwrite')
+  const tx = await openTransaction([RECEIVED_FILE_STORE, RECEIVED_FILE_CHUNK_STORE], 'readwrite')
   tx.objectStore(RECEIVED_FILE_STORE).delete(storageKey)
   const chunkStore = tx.objectStore(RECEIVED_FILE_CHUNK_STORE)
   const index = chunkStore.index('storageKey')
@@ -257,8 +313,7 @@ export async function getResumeInfo(
 }
 
 export async function clearAllStoredFiles(): Promise<void> {
-  const db = await openStorage()
-  const tx = db.transaction([RECEIVED_FILE_STORE, RECEIVED_FILE_CHUNK_STORE], 'readwrite')
+  const tx = await openTransaction([RECEIVED_FILE_STORE, RECEIVED_FILE_CHUNK_STORE], 'readwrite')
   tx.objectStore(RECEIVED_FILE_STORE).clear()
   tx.objectStore(RECEIVED_FILE_CHUNK_STORE).clear()
   await transactionDone(tx)

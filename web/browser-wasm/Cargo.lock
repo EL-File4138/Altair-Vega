@@ -110,17 +110,22 @@ dependencies = [
  "console_error_panic_hook",
  "hex",
  "iroh",
+ "iroh-base",
  "js-sys",
  "n0-future",
+ "n0-watcher",
+ "noq-udp",
  "serde",
  "serde-wasm-bindgen 0.6.5",
  "serde_json",
+ "tokio",
  "tracing",
  "tracing-subscriber",
  "tracing-subscriber-wasm",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "wasm-streams 0.7.1",
+ "web-sys",
 ]
 
 [[package]]

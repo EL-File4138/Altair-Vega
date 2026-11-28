@@ -49,6 +49,7 @@ export default function PeerBanner() {
             {(peer) => {
               const selected = () => peer.endpointId === state.selectedPeerId
               const statusPill = () => (peer.left ? 'Left' : formatPathLabel(peer.path))
+              const fallbackLabel = () => (peer.nearby ? 'Nearby' : peerTypeLabel(peer.peerType, peer.label))
               return (
                 <button
                   type="button"
@@ -71,7 +72,7 @@ export default function PeerBanner() {
                     when={selected()}
                     fallback={
                       <span class="pill pill-neutral peer-list-kind">
-                        {statusPill() ?? peerTypeLabel(peer.peerType, peer.label)}
+                        {statusPill() ?? fallbackLabel()}
                       </span>
                     }
                   >

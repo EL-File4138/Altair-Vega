@@ -46,7 +46,32 @@ const CONNECTION_STATUS_META = {
 } as const
 
 export default function ConnectionStatus() {
-  const meta = () => CONNECTION_STATUS_META[state.connectionState]
+  const meta = () => {
+    if (state.pairingMode === 'webrtc-local' && state.connectionState === 'fallback') {
+      return {
+        label: 'Relay fallback',
+        pillClass: 'pill-warning',
+        dotClass: 'status-dot-warning',
+      }
+    }
+    if (state.pairingMode !== 'webrtc-local' && state.connectionState === 'ready' && state.nearbyEnabled) {
+      if (state.nearbyState === 'connected') {
+        return {
+          label: 'Nearby',
+          pillClass: 'pill-success',
+          dotClass: 'status-dot-success',
+        }
+      }
+      if (state.nearbyState === 'connecting' || state.nearbyState === 'reconnecting') {
+        return {
+          label: 'Connecting...',
+          pillClass: 'pill-neutral',
+          dotClass: 'status-dot-neutral status-dot-pulse',
+        }
+      }
+    }
+    return CONNECTION_STATUS_META[state.connectionState]
+  }
 
   return (
     <span class={`pill connection-status ${meta().pillClass}`} aria-live="polite">

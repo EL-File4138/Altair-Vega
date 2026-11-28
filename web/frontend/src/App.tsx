@@ -5,6 +5,8 @@ import {
   saveCode,
   setCode,
   setPairingMode,
+  setNearbyEnabled,
+  setNearbyState,
   setPeerTransport,
   clearPeers,
   setConnectionState,
@@ -27,7 +29,7 @@ import {
   persistReceivedChunkBatch,
   markReceivedFileCompleted,
 } from './lib/wasm'
-import { connectRoom } from './lib/rendezvous'
+import { connectNearby, connectRoom } from './lib/rendezvous'
 import { handleRelayPayload, requestResumeInfo } from './lib/resume'
 import { listReceivedFiles, type StoreChunkInput } from './lib/storage'
 import { makeStorageKey, fullMissingRanges, generateId } from './lib/format'
@@ -35,7 +37,14 @@ import { encodeMessageBody, type MessageRenderMode } from './lib/message-format'
 import { generate_short_code, normalize_short_code } from './lib/short-code'
 import { readPairingHashFromLocation } from './lib/local-pairing'
 import { isWebRtcSignalPayload, RoomWebRtcManager } from './lib/webrtc'
-import type { RendezvousEvent, RawBrowserEvent, BrowserEvent, PeerPath } from './lib/types'
+import type {
+  RendezvousEvent,
+  RawBrowserEvent,
+  BrowserEvent,
+  PeerPath,
+  RoomConnection,
+  RoomPeerInfo,
+} from './lib/types'
 
 import Header from './components/Header'
 import CodeInput from './components/CodeInput'
@@ -80,8 +89,48 @@ export default function App() {
   const [initialPairToken, setInitialPairToken] = createSignal<string | null>(null)
   const receiveStartTimes = new Map<string, number>()
   const receiveTransferredBytes = new Map<string, number>()
+  const codeRoomPeers = new Map<string, RoomPeerInfo>()
+  const nearbyRoomPeers = new Map<string, RoomPeerInfo>()
+  let nearbyConnection: RoomConnection | null = null
   let pendingChunks: StoreChunkInput[] = []
   let chunkFlushChain: Promise<void> = Promise.resolve()
+
+  const getSignalingConnection = (peerEndpointId: string): RoomConnection | null => {
+    if (
+      codeRoomPeers.has(peerEndpointId) &&
+      state.connectionState === 'connected' &&
+      state.roomConnection
+    ) {
+      return state.roomConnection
+    }
+    if (
+      nearbyRoomPeers.has(peerEndpointId) &&
+      state.nearbyState === 'connected' &&
+      nearbyConnection
+    ) {
+      return nearbyConnection
+    }
+    if (state.connectionState === 'connected' && state.roomConnection) {
+      return state.roomConnection
+    }
+    if (state.nearbyState === 'connected' && nearbyConnection) {
+      return nearbyConnection
+    }
+    return null
+  }
+
+  const syncCombinedPeers = () => {
+    const combined: Array<RoomPeerInfo & { nearby?: boolean; autoSelect?: boolean }> = []
+    for (const peer of codeRoomPeers.values()) {
+      combined.push({ ...peer, nearby: false, autoSelect: true })
+    }
+    for (const peer of nearbyRoomPeers.values()) {
+      if (!codeRoomPeers.has(peer.endpointId)) {
+        combined.push({ ...peer, nearby: true, autoSelect: false })
+      }
+    }
+    reconcileRoomPeers(combined)
+  }
 
   const flushPendingChunks = (): Promise<void> => {
     if (chunkFlushTimer) {
@@ -97,7 +146,11 @@ export default function App() {
       const files = await persistReceivedChunkBatch(batch)
       for (const file of files) {
         upsertReceivedFile(file)
-        updateFileInChat(file.storageKey, { bytesComplete: file.bytesComplete, completed: file.completed })
+        updateFileInChat(
+          file.storageKey,
+          { bytesComplete: file.bytesComplete, completed: file.completed },
+          file.endpointId,
+        )
       }
     })
     chunkFlushChain = run.catch(() => {})
@@ -107,7 +160,7 @@ export default function App() {
   const roomWebRtc = new RoomWebRtcManager(
     () => state.node,
     () => state.endpointId,
-    () => (state.connectionState === 'connected' ? state.roomConnection : null),
+    (peerEndpointId) => getSignalingConnection(peerEndpointId),
     {
       onPeerOpen(peerEndpointId, icePair) {
         setPeerTransport(peerEndpointId, 'webrtc', icePair ?? null)
@@ -117,6 +170,53 @@ export default function App() {
       },
     },
   )
+
+  const closePeersOnlyIn = (removed: Map<string, RoomPeerInfo>, retained: Map<string, RoomPeerInfo>) => {
+    for (const peerId of removed.keys()) {
+      if (!retained.has(peerId)) {
+        roomWebRtc.handlePeerLeft(peerId)
+      }
+    }
+  }
+
+  const startNearby = () => {
+    if (nearbyConnection || !state.node || !state.endpointId) return
+    setNearbyState('connecting')
+    nearbyConnection = connectNearby(state.endpointId, {
+      onOpen() {
+        setNearbyState('connected')
+      },
+      onEvent(event: RendezvousEvent) {
+        handleRendezvousEvent(event, 'nearby')
+      },
+      onClose() {
+        closePeersOnlyIn(nearbyRoomPeers, codeRoomPeers)
+        nearbyRoomPeers.clear()
+        syncCombinedPeers()
+        setNearbyState('error')
+      },
+      onError() {
+        setNearbyState('error')
+      },
+      onReconnecting() {
+        closePeersOnlyIn(nearbyRoomPeers, codeRoomPeers)
+        setNearbyState('reconnecting')
+      },
+    })
+  }
+
+  const stopNearby = () => {
+    if (nearbyConnection) {
+      nearbyConnection.close()
+      nearbyConnection = null
+    }
+    if (nearbyRoomPeers.size > 0) {
+      closePeersOnlyIn(nearbyRoomPeers, codeRoomPeers)
+      nearbyRoomPeers.clear()
+      syncCombinedPeers()
+    }
+    setNearbyState('off')
+  }
 
   const selectedPeer = () => state.peers.find((peer) => peer.endpointId === state.selectedPeerId)
   const canSendToSelectedPeer = () => Boolean(state.selectedPeerId) && !selectedPeer()?.left
@@ -173,13 +273,43 @@ export default function App() {
     if (announceTimer) window.clearInterval(announceTimer)
     if (backdropTimer) window.clearTimeout(backdropTimer)
     if (chunkFlushTimer) window.clearTimeout(chunkFlushTimer)
+    stopNearby()
     roomWebRtc.closeAll()
     state.roomConnection?.close()
   })
 
   createEffect(() => {
-    if (state.pairingMode === 'webrtc-local' || !state.roomConnection) {
+    if (state.pairingMode === 'webrtc-local') {
+      stopNearby()
+      codeRoomPeers.clear()
       roomWebRtc.closeAll()
+      return
+    }
+    if (!state.roomConnection && !nearbyConnection) {
+      roomWebRtc.closeAll()
+    }
+  })
+
+  createEffect(() => {
+    const shouldConnectNearby =
+      state.pairingMode !== 'webrtc-local' &&
+      state.nearbyEnabled &&
+      Boolean(state.node) &&
+      Boolean(state.endpointId)
+    if (shouldConnectNearby) {
+      startNearby()
+    } else {
+      stopNearby()
+    }
+  })
+
+  createEffect(() => {
+    const selectedId = state.selectedPeerId
+    if (!selectedId || state.pairingMode === 'webrtc-local') return
+    if (state.nearbyState !== 'connected') return
+    const nearbyPeer = nearbyRoomPeers.get(selectedId)
+    if (nearbyPeer && !codeRoomPeers.has(selectedId)) {
+      roomWebRtc.connectPeer(nearbyPeer.endpointId, nearbyPeer.peerType)
     }
   })
 
@@ -205,11 +335,13 @@ export default function App() {
     try { normalized = normalize_short_code(rawCode) }
     catch { addToast('error', 'Invalid code format'); return }
     saveCode(normalized)
-    roomWebRtc.closeAll()
+    closePeersOnlyIn(codeRoomPeers, nearbyRoomPeers)
+    codeRoomPeers.clear()
     receiveStartTimes.clear()
     receiveTransferredBytes.clear()
     clearPeers()
     clearChat()
+    syncCombinedPeers()
     state.roomConnection?.close()
     if (announceTimer) { window.clearInterval(announceTimer); announceTimer = 0 }
     setConnectionState('connecting')
@@ -217,9 +349,11 @@ export default function App() {
 
     const conn = connectRoom(normalized, state.endpointId, {
       onOpen() { diagnostic('rendezvous', 'ok'); setConnectionState('connected'); addToast('success', `Joined room`) },
-      onEvent(event: RendezvousEvent) { handleRendezvousEvent(event) },
+      onEvent(event: RendezvousEvent) { handleRendezvousEvent(event, 'code') },
       onClose(_code, reason) {
-        roomWebRtc.closeAll()
+        closePeersOnlyIn(codeRoomPeers, nearbyRoomPeers)
+        codeRoomPeers.clear()
+        syncCombinedPeers()
         diagnostic('rendezvous', 'failed')
         void submitDiagnostics('failure')
         setConnectionState('fallback')
@@ -227,7 +361,7 @@ export default function App() {
       },
       onError() { diagnostic('rendezvous', 'failed'); void submitDiagnostics('failure'); addToast('warning', 'Room service connection failed') },
       onReconnecting(_code, attempt, delayMs) {
-        roomWebRtc.closeAll()
+        closePeersOnlyIn(codeRoomPeers, nearbyRoomPeers)
         diagnostic('rendezvous', 'retry', attempt)
         setConnectionState('reconnecting')
         addToast('warning', `Reconnecting to room service (${attempt}) in ${Math.round(delayMs / 1000)}s`)
@@ -241,25 +375,70 @@ export default function App() {
     setRoomConnection(conn)
   }
 
-  function handleRendezvousEvent(event: RendezvousEvent) {
+  function handleRendezvousEvent(event: RendezvousEvent, source: 'code' | 'nearby') {
+    const targetMap = source === 'code' ? codeRoomPeers : nearbyRoomPeers
+    const otherMap = source === 'code' ? nearbyRoomPeers : codeRoomPeers
+    const signalingConn = source === 'code' ? state.roomConnection : nearbyConnection
+
     switch (event.type) {
       case 'snapshot':
-        reconcileRoomPeers(event.peers)
-        roomWebRtc.syncPeers(event.peers)
+        targetMap.clear()
+        for (const peer of event.peers) {
+          if (peer.endpointId !== state.endpointId) {
+            targetMap.set(peer.endpointId, peer)
+          }
+        }
+        syncCombinedPeers()
+        if (source === 'code') {
+          roomWebRtc.syncPeers(event.peers, new Set(nearbyRoomPeers.keys()))
+        } else {
+          const selected = nearbyRoomPeers.get(state.selectedPeerId)
+          if (selected && !codeRoomPeers.has(selected.endpointId)) {
+            roomWebRtc.connectPeer(selected.endpointId, selected.peerType)
+          }
+        }
         break
       case 'peer-joined':
-        if (upsertPeer(event.endpointId, event.connectedAt, event.peerType, event.label)) addToast('info', 'Peer joined')
-        roomWebRtc.handlePeerJoined(event.endpointId, event.peerType)
+        if (event.endpointId === state.endpointId) break
+        targetMap.set(event.endpointId, {
+          endpointId: event.endpointId,
+          connectedAt: event.connectedAt,
+          peerType: event.peerType,
+          label: event.label,
+        })
+        if (source === 'code') {
+          if (
+            upsertPeer(event.endpointId, event.connectedAt, event.peerType, event.label, {
+              autoSelect: true,
+              nearby: false,
+            })
+          ) {
+            addToast('info', 'Peer joined')
+          }
+          roomWebRtc.handlePeerJoined(event.endpointId, event.peerType)
+        } else if (!codeRoomPeers.has(event.endpointId)) {
+          upsertPeer(event.endpointId, event.connectedAt, event.peerType, event.label, {
+            autoSelect: false,
+            nearby: true,
+          })
+        }
         break
       case 'peer-left':
+        targetMap.delete(event.endpointId)
+        if (otherMap.has(event.endpointId)) {
+          syncCombinedPeers()
+          break
+        }
         roomWebRtc.handlePeerLeft(event.endpointId)
-        if (markPeerLeft(event.endpointId)) addToast('info', 'Peer left')
+        if (markPeerLeft(event.endpointId, source === 'nearby') && source === 'code') {
+          addToast('info', 'Peer left')
+        }
         break
       case 'relay':
         if (isWebRtcSignalPayload(event.payload)) {
           void roomWebRtc.handleSignal(event.fromEndpointId, event.payload)
         } else {
-          void handleRelayPayload(event.fromEndpointId, event.payload, state.roomConnection)
+          void handleRelayPayload(event.fromEndpointId, event.payload, signalingConn)
         }
         break
     }
@@ -301,12 +480,26 @@ export default function App() {
           (receiveTransferredBytes.get(transferKey) ?? 0) + event.chunkBytes,
         )
         const storageKey = makeStorageKey(event.endpointId, event.hashHex)
-        if (event.chunkIndex === 0) {
-          addChatMessage({ id: generateId(), direction: 'received', variant: 'file', peerEndpointId: event.endpointId, timestamp: Date.now(),
-            fileTransfer: { name: event.name, sizeBytes: event.sizeBytes, bytesComplete: event.bytesComplete, hashHex: event.hashHex, mimeType: event.mimeType, completed: false, storageKey },
+        if (
+          event.chunkIndex === 0 ||
+          !updateFileInChat(storageKey, { bytesComplete: event.bytesComplete }, event.endpointId)
+        ) {
+          addChatMessage({
+            id: generateId(),
+            direction: 'received',
+            variant: 'file',
+            peerEndpointId: event.endpointId,
+            timestamp: Date.now(),
+            fileTransfer: {
+              name: event.name,
+              sizeBytes: event.sizeBytes,
+              bytesComplete: event.bytesComplete,
+              hashHex: event.hashHex,
+              mimeType: event.mimeType,
+              completed: false,
+              storageKey,
+            },
           })
-        } else {
-          updateFileInChat(storageKey, { bytesComplete: event.bytesComplete })
         }
         pendingChunks.push(extractReceivedChunk(event, node))
         if (pendingChunks.length >= CHUNK_BATCH_SIZE) {
@@ -339,20 +532,39 @@ export default function App() {
         })
         const file = await markReceivedFileCompleted(event)
         upsertReceivedFile(file)
-        updateFileInChat(file.storageKey, {
+        const completedUpdate = {
           bytesComplete: file.sizeBytes,
           completed: true,
           ...(durationMs !== undefined ? { durationMs } : {}),
           ...(transferredBytes !== undefined && transferredBytes > 0 ? { transferredBytes } : {}),
           path,
-        })
+        }
+        if (!updateFileInChat(file.storageKey, completedUpdate, event.endpointId)) {
+          addChatMessage({
+            id: generateId(),
+            direction: 'received',
+            variant: 'file',
+            peerEndpointId: event.endpointId,
+            timestamp: Date.now(),
+            fileTransfer: {
+              name: file.name,
+              sizeBytes: file.sizeBytes,
+              hashHex: file.hashHex,
+              mimeType: file.mimeType,
+              storageKey: file.storageKey,
+              ...completedUpdate,
+            },
+          })
+        }
         addToast('success', `Received ${event.name}`)
         break
       }
       case 'sentFileChunk':
-        updateFileInChat(makeStorageKey(state.endpointId, event.hashHex), {
-          bytesComplete: event.bytesComplete,
-        })
+        updateFileInChat(
+          makeStorageKey(state.endpointId, event.hashHex),
+          { bytesComplete: event.bytesComplete },
+          event.endpointId,
+        )
         break
       case 'sentFile': addToast('success', `Sent ${event.name}`); break
       case 'error': addToast('error', event.message); break
@@ -390,7 +602,7 @@ export default function App() {
       addChatMessage({ id: generateId(), direction: 'sent', variant: 'file', peerEndpointId: targetPeerId, timestamp: Date.now(),
         fileTransfer: { name: file.name, sizeBytes: bytes.byteLength, bytesComplete: 0, hashHex, mimeType, completed: bytes.byteLength === 0, storageKey, blobUrl },
       })
-      const resume = await requestResumeInfo(state.roomConnection, state.endpointId, targetPeerId, {
+      const resume = await requestResumeInfo(getSignalingConnection(targetPeerId), state.endpointId, targetPeerId, {
         storageKey, hashHex, sizeBytes: bytes.byteLength, chunkSizeBytes: FILE_CHUNK_SIZE_BYTES, name: file.name, mimeType,
       })
       const missingRanges = resume?.missingRanges ?? fullMissingRanges(bytes.byteLength, FILE_CHUNK_SIZE_BYTES)
@@ -400,13 +612,17 @@ export default function App() {
       const durationMs = Math.max(1, Math.round(performance.now() - startedAt))
       const path = resolvePeerPath(state.node, targetPeerId)
       recordDiagnostic({ atMs: 0, stage: 'transfer', outcome: 'ok', path, durationMs })
-      updateFileInChat(storageKey, {
-        bytesComplete: bytes.byteLength,
-        completed: true,
-        durationMs,
-        transferredBytes,
-        path,
-      })
+      updateFileInChat(
+        storageKey,
+        {
+          bytesComplete: bytes.byteLength,
+          completed: true,
+          durationMs,
+          transferredBytes,
+          path,
+        },
+        targetPeerId,
+      )
     } catch (err) {
       diagnostic('transfer', 'failed')
       void submitDiagnostics('failure')
@@ -476,7 +692,15 @@ export default function App() {
             <Show
               when={state.pairingMode === 'webrtc-local'}
               fallback={
-                <CodeInput code={state.code} onCodeChange={setCode} onSubmit={handleCodeSubmit} onGenerate={handleGenerateCode} />
+                <CodeInput
+                  code={state.code}
+                  onCodeChange={setCode}
+                  onSubmit={handleCodeSubmit}
+                  onGenerate={handleGenerateCode}
+                  nearbyEnabled={state.nearbyEnabled}
+                  nearbyState={state.nearbyState}
+                  onToggleNearby={setNearbyEnabled}
+                />
               }
             >
               <LocalPairing

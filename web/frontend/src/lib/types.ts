@@ -1,6 +1,7 @@
 /* Shared TypeScript types for Altair Vega web frontend */
 import type {
   RendezvousRelayPayload,
+  RoomPeerInfo,
   ResumeQueryPayload,
   ResumeRelayPayload,
   ResumeReplyPayload,
@@ -14,6 +15,7 @@ import type {
 
 export type {
   RendezvousRelayPayload,
+  RoomPeerInfo,
   ResumeQueryPayload,
   ResumeRelayPayload,
   ResumeReplyPayload,
@@ -133,8 +135,11 @@ export type Peer = {
   label?: string
   path?: PeerPath
   icePair?: IcePairSummary
+  nearby?: boolean
   left?: boolean
 }
+
+export type NearbyState = 'off' | 'connecting' | 'connected' | 'reconnecting' | 'error'
 
 export type ReceivedFile = {
   storageKey: string

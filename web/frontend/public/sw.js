@@ -1,18 +1,25 @@
-const CACHE_NAME = 'altair-vega-web-v1'
+const CACHE_NAME = 'altair-vega-web-v2'
 const CORE_ASSETS = ['./', './index.html', './manifest.webmanifest', './logo.avif']
 const INDEX_URL = new URL('./index.html', self.registration.scope).toString()
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(CORE_ASSETS)).catch(() => undefined),
+    caches
+      .open(CACHE_NAME)
+      .then((cache) => cache.addAll(CORE_ASSETS))
+      .catch(() => undefined)
+      .then(() => self.skipWaiting()),
   )
 })
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key))),
-    ),
+    caches
+      .keys()
+      .then((keys) =>
+        Promise.all(keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key))),
+      )
+      .then(() => self.clients.claim()),
   )
 })
 
@@ -38,24 +45,17 @@ function cacheFirstWithBackgroundUpdate(request) {
 
 function navigationResponse(request) {
   return caches.open(CACHE_NAME).then(async (cache) => {
-    const cached = (await cache.match(request)) ?? (await cache.match(INDEX_URL))
-    const update = fetch(request).then((response) => {
+    try {
+      const response = await fetch(request)
       if (response.ok) {
         cache.put(request, response.clone())
         cache.put(INDEX_URL, response.clone())
       }
       return response
-    })
-
-    if (cached) {
-      update.catch(() => undefined)
-      return cached
+    } catch {
+      const cached = (await cache.match(request)) ?? (await cache.match(INDEX_URL))
+      return cached ?? new Response('Altair-Vega is unavailable offline.', { status: 503 })
     }
-
-    return update.catch(async () => {
-      const fallback = await cache.match(INDEX_URL)
-      return fallback ?? new Response('Altair-Vega is unavailable offline.', { status: 503 })
-    })
   })
 }
 

@@ -3,7 +3,9 @@ import {
   RENDEZVOUS_CLOSE_INVALID_PAYLOAD,
   RENDEZVOUS_CLOSE_MESSAGE_TOO_LARGE,
   RENDEZVOUS_CLOSE_ROOM_EXPIRED,
+  RENDEZVOUS_NEARBY_MODE,
   RENDEZVOUS_PATH,
+  normalizeClientNetworkGroup,
   type RendezvousClientEvent,
   type RendezvousServerEvent,
   type RoomPeerInfo,
@@ -29,10 +31,12 @@ type RoomLimits = {
   maxRoomAgeMs: number
   maxPeers: number
   maxMessageBytes: number
+  noExpiry?: boolean
 }
 
 const DEFAULT_ROOM_TTL_SECONDS = 30 * 60
 const DEFAULT_MAX_ROOM_PEERS = 8
+const DEFAULT_MAX_NEARBY_PEERS = 16
 const DEFAULT_MAX_MESSAGE_BYTES = 256 * 1024
 const MAX_CODE_BYTES = 128
 const MAX_ENDPOINT_ID_BYTES = 128
@@ -61,20 +65,39 @@ export default {
       return new Response('Expected Upgrade: websocket', { status: 426 })
     }
 
-    const code = url.searchParams.get('code')?.trim()
+    const mode = url.searchParams.get('mode')?.trim()
     const endpointId = url.searchParams.get('endpointId')?.trim()
-    if (!code || !endpointId) {
-      return new Response('Missing code or endpointId', { status: 400 })
-    }
-    if (!isSafeToken(code, MAX_CODE_BYTES) || !isSafeToken(endpointId, MAX_ENDPOINT_ID_BYTES)) {
-      return new Response('Invalid code or endpointId', { status: 400 })
+    if (!endpointId || !isSafeToken(endpointId, MAX_ENDPOINT_ID_BYTES)) {
+      return new Response('Missing or invalid endpointId', { status: 400 })
     }
 
-    const id = env.ROOMS.idFromName(code)
+    let roomName: string
+    const isNearby = mode === RENDEZVOUS_NEARBY_MODE
+    if (isNearby) {
+      const clientIp = extractClientIp(request)
+      const networkGroup = normalizeClientNetworkGroup(clientIp)
+      if (!networkGroup) {
+        return new Response('Unable to determine client network', { status: 400 })
+      }
+      roomName = `nearby:${await hashNetworkGroup(networkGroup)}`
+    } else {
+      const code = url.searchParams.get('code')?.trim()
+      if (!code || !isSafeToken(code, MAX_CODE_BYTES)) {
+        return new Response('Missing or invalid code', { status: 400 })
+      }
+      roomName = code
+    }
+
+    const id = env.ROOMS.idFromName(roomName)
     const nextUrl = new URL(request.url)
     nextUrl.searchParams.set('roomTtlSeconds', env.ROOM_TTL_SECONDS ?? '')
     nextUrl.searchParams.set('maxRoomPeers', env.MAX_ROOM_PEERS ?? '')
     nextUrl.searchParams.set('maxMessageBytes', env.MAX_MESSAGE_BYTES ?? '')
+    if (isNearby) {
+      nextUrl.searchParams.set('nearby', '1')
+    } else {
+      nextUrl.searchParams.delete('nearby')
+    }
     return env.ROOMS.get(id).fetch(new Request(nextUrl, request))
   },
 }
@@ -271,6 +294,9 @@ export class Room extends DurableObject {
   }
 
   private isExpired(limits: RoomLimits, now: number) {
+    if (limits.noExpiry) {
+      return false
+    }
     return now - this.createdAt > limits.maxRoomAgeMs
   }
 
@@ -311,8 +337,27 @@ function isRoomLimits(value: unknown): value is RoomLimits {
   return (
     typeof limits.maxRoomAgeMs === 'number' &&
     typeof limits.maxPeers === 'number' &&
-    typeof limits.maxMessageBytes === 'number'
+    typeof limits.maxMessageBytes === 'number' &&
+    (limits.noExpiry === undefined || typeof limits.noExpiry === 'boolean')
   )
+}
+
+function extractClientIp(request: Request): string | null {
+  const cfIp = request.headers.get('CF-Connecting-IP')?.trim()
+  if (cfIp) {
+    return cfIp
+  }
+  const forwarded = request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim()
+  return forwarded || null
+}
+
+async function hashNetworkGroup(networkGroup: string): Promise<string> {
+  const bytes = new TextEncoder().encode(`altair-vega-nearby:v1:${networkGroup}`)
+  const digest = await crypto.subtle.digest('SHA-256', bytes)
+  return [...new Uint8Array(digest)]
+    .slice(0, 16)
+    .map((byte) => byte.toString(16).padStart(2, '0'))
+    .join('')
 }
 
 function isTrustedOrigin(request: Request, allowedOriginsValue: string | undefined) {
@@ -336,10 +381,16 @@ function parseAllowedOrigins(value: string | undefined) {
 }
 
 function roomLimitsFromUrl(url: URL): RoomLimits {
+  const isNearby = url.searchParams.get('nearby') === '1'
   return {
     maxRoomAgeMs: positiveIntParam(url, 'roomTtlSeconds', DEFAULT_ROOM_TTL_SECONDS) * 1000,
-    maxPeers: positiveIntParam(url, 'maxRoomPeers', DEFAULT_MAX_ROOM_PEERS),
+    maxPeers: positiveIntParam(
+      url,
+      'maxRoomPeers',
+      isNearby ? DEFAULT_MAX_NEARBY_PEERS : DEFAULT_MAX_ROOM_PEERS,
+    ),
     maxMessageBytes: positiveIntParam(url, 'maxMessageBytes', DEFAULT_MAX_MESSAGE_BYTES),
+    ...(isNearby ? { noExpiry: true } : {}),
   }
 }
 

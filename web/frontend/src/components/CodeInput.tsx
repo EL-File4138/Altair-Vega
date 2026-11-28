@@ -1,9 +1,10 @@
 import { For, Show, createEffect, createSignal, onCleanup, onMount, type JSX } from 'solid-js'
 import qrcode from 'qrcode-generator'
-import { Check, Copy, Link2, QrCode, RefreshCcw } from 'lucide-solid'
+import { Check, Copy, Link2, Maximize2, QrCode, Radar, RefreshCcw, X } from 'lucide-solid'
 
 import { addToast, state } from '../lib/state'
 import { normalize_short_code } from '../lib/short-code'
+import type { NearbyState } from '../lib/types'
 
 import './CodeInput.css'
 
@@ -12,6 +13,9 @@ type CodeInputProps = {
   onCodeChange: (code: string) => void
   onSubmit: (code: string) => void
   onGenerate: () => void
+  nearbyEnabled: boolean
+  nearbyState: NearbyState
+  onToggleNearby: (enabled: boolean) => void
 }
 
 type SegmentIndex = 0 | 1 | 2 | 3
@@ -134,6 +138,7 @@ export default function CodeInput(props: CodeInputProps) {
   const [copied, setCopied] = createSignal(false)
   const [linkCopied, setLinkCopied] = createSignal(false)
   const [showQr, setShowQr] = createSignal(false)
+  const [enlargedQr, setEnlargedQr] = createSignal(false)
   const inputRefs: Array<HTMLInputElement | undefined> = []
 
   let syncingFromProps = false
@@ -217,7 +222,8 @@ export default function CodeInput(props: CodeInputProps) {
     const qr = qrcode(0, 'M')
     qr.addData(link)
     qr.make()
-    return qr.createDataURL(5, 2)
+    // 4-module quiet zone (ISO/IEC 18004) at 5px/module.
+    return qr.createDataURL(5, 20)
   }
 
   const handleCopyLink = async () => {
@@ -363,10 +369,73 @@ export default function CodeInput(props: CodeInputProps) {
       </div>
 
       <Show when={showQr() && qrDataUrl()}>
-        <div id="code-input-qr-panel" class="code-input-qr-panel">
+        <button
+          id="code-input-qr-panel"
+          type="button"
+          class="code-input-qr-panel"
+          onClick={() => setEnlargedQr(true)}
+          title="Click to enlarge QR code for easier scanning"
+        >
           <img src={qrDataUrl()!} alt="QR code for connection link" class="code-input-qr-image" />
+          <span class="code-input-qr-enlarge">
+            <Maximize2 size={11} />
+            Tap to enlarge
+          </span>
+        </button>
+      </Show>
+
+      <Show when={enlargedQr() && qrDataUrl()}>
+        <div
+          class="code-input-qr-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Connection QR"
+          onClick={() => setEnlargedQr(false)}
+        >
+          <div class="code-input-qr-modal-card" onClick={(e) => e.stopPropagation()}>
+            <div class="code-input-qr-modal-header">
+              <span>Connection QR</span>
+              <button
+                type="button"
+                class="btn btn-ghost btn-icon"
+                onClick={() => setEnlargedQr(false)}
+                aria-label="Close enlarged QR"
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <img src={qrDataUrl()!} alt="QR code for connection link" class="code-input-qr-modal-image" />
+          </div>
         </div>
       </Show>
+      <div class="code-input-nearby">
+        <div class="code-input-nearby-copy">
+          <span class="code-input-nearby-title">
+            <Radar size={13} />
+            Discover nearby
+          </span>
+          <span class="code-input-nearby-hint">
+            {!props.nearbyEnabled
+              ? 'Find devices on this network'
+              : props.nearbyState === 'connected'
+                ? 'Visible on this network'
+                : props.nearbyState === 'error'
+                  ? 'Nearby service unavailable'
+                  : 'Connecting to network discovery...'}
+          </span>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          class={`code-input-switch ${props.nearbyEnabled ? 'is-on' : ''}`}
+          aria-checked={props.nearbyEnabled}
+          aria-label="Discover nearby devices on this network"
+          disabled={!state.node || !state.endpointId}
+          onClick={() => props.onToggleNearby(!props.nearbyEnabled)}
+        >
+          <span class="code-input-switch-thumb" aria-hidden="true" />
+        </button>
+      </div>
     </section>
   )
 }

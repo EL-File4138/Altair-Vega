@@ -1,4 +1,4 @@
-import { describeRendezvousClose, RENDEZVOUS_PATH } from '../../../rendezvous-protocol'
+import { describeRendezvousClose, RENDEZVOUS_NEARBY_MODE, RENDEZVOUS_PATH } from '../../../rendezvous-protocol'
 import type { RendezvousEvent, RoomConnection, PresenceMessage } from './types'
 
 const DEFAULT_RENDEZVOUS_URL = import.meta.env.VITE_DEFAULT_RENDEZVOUS_URL?.trim() ?? ''
@@ -124,6 +124,99 @@ export function connectRoom(
       }
       if (!socket || socket.readyState !== WebSocket.OPEN) {
         callbacks.onFallbackRelayUnavailable()
+        return
+      }
+      socket.send(
+        JSON.stringify({
+          type: 'relay',
+          toEndpointId,
+          payload,
+        }),
+      )
+    },
+  }
+}
+
+export type NearbyCallbacks = {
+  onOpen: () => void
+  onEvent: (event: RendezvousEvent) => void
+  onClose: (reason?: string) => void
+  onError: () => void
+  onReconnecting: (attempt: number, delayMs: number) => void
+}
+
+export function connectNearby(
+  endpointId: string,
+  callbacks: NearbyCallbacks,
+): RoomConnection {
+  let closedIntentionally = false
+  let reconnectAttempts = 0
+  let reconnectTimer = 0
+  let socket: WebSocket | null = null
+
+  const openSocket = () => {
+    const wsUrl = getRendezvousUrl()
+    wsUrl.searchParams.delete('code')
+    wsUrl.searchParams.set('mode', RENDEZVOUS_NEARBY_MODE)
+    wsUrl.searchParams.set('endpointId', endpointId)
+    wsUrl.searchParams.set('peerType', 'browser-web')
+    wsUrl.searchParams.set('label', 'Browser Web')
+
+    const nextSocket = new WebSocket(wsUrl)
+    socket = nextSocket
+    let disconnected = false
+
+    const handleDisconnect = (event?: CloseEvent) => {
+      if (closedIntentionally || disconnected) return
+      disconnected = true
+      if (socket === nextSocket) socket = null
+
+      const closeReason = event ? describeRendezvousClose(event.code, event.reason) : null
+      if (closeReason) {
+        callbacks.onClose(closeReason)
+        return
+      }
+
+      if (reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
+        reconnectAttempts += 1
+        const delayMs = RECONNECT_BASE_DELAY_MS * 2 ** (reconnectAttempts - 1)
+        callbacks.onReconnecting(reconnectAttempts, delayMs)
+        reconnectTimer = window.setTimeout(openSocket, delayMs)
+        return
+      }
+
+      callbacks.onClose()
+    }
+
+    nextSocket.addEventListener('open', () => {
+      reconnectAttempts = 0
+      callbacks.onOpen()
+    })
+
+    nextSocket.addEventListener('message', (event) => {
+      const message = JSON.parse(String(event.data)) as RendezvousEvent
+      callbacks.onEvent(message)
+    })
+
+    nextSocket.addEventListener('close', handleDisconnect)
+
+    nextSocket.addEventListener('error', () => {
+      callbacks.onError()
+      handleDisconnect()
+      nextSocket.close()
+    })
+  }
+
+  openSocket()
+
+  return {
+    close() {
+      closedIntentionally = true
+      if (reconnectTimer) window.clearTimeout(reconnectTimer)
+      socket?.close()
+    },
+    sendRelay(toEndpointId, payload) {
+      if (!socket || socket.readyState !== WebSocket.OPEN) {
         return
       }
       socket.send(

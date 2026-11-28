@@ -1,6 +1,6 @@
 import { Show, createEffect, createMemo, createSignal, onCleanup } from 'solid-js'
 import qrcode from 'qrcode-generator'
-import { Camera, Check, CheckCircle2, Copy, Link2, QrCode, RefreshCcw, Wifi } from 'lucide-solid'
+import { Camera, Check, CheckCircle2, Copy, Link2, Maximize2, QrCode, RefreshCcw, Wifi, X } from 'lucide-solid'
 
 import {
   addToast,
@@ -45,7 +45,8 @@ function renderQrDataUrl(text: string): string | null {
     const qr = qrcode(0, 'L')
     qr.addData(text)
     qr.make()
-    return qr.createDataURL(4, 2)
+    // 4-module quiet zone (ISO/IEC 18004) at 6px/module for reliable mobile camera scanning.
+    return qr.createDataURL(6, 24)
   } catch {
     return null
   }
@@ -77,11 +78,15 @@ export default function LocalPairing(props: LocalPairingProps) {
   const [errorMessage, setErrorMessage] = createSignal<string | null>(null)
   const [copiedKind, setCopiedKind] = createSignal<'link' | 'code' | 'answer' | null>(null)
   const [connectedSummary, setConnectedSummary] = createSignal<string>('')
+  const [connectedPath, setConnectedPath] = createSignal<'webrtc' | 'relay'>('webrtc')
+  const [answerFallbackReady, setAnswerFallbackReady] = createSignal(false)
+  const [enlargedQr, setEnlargedQr] = createSignal<{ src: string; title: string } | null>(null)
 
   const activeSessions = new Map<string, LocalWebRtcSession>()
   const peersWithRelay = new Set<string>()
   let pendingSession: LocalWebRtcSession | null = null
   let consumedInitialToken = false
+  let applyingOffer = false
   let copiedTimer = 0
 
   const offerUrl = createMemo(() => (offerToken() ? buildPairingOfferUrl(offerToken()) : ''))
@@ -98,12 +103,27 @@ export default function LocalPairing(props: LocalPairingProps) {
   const resetToIdle = () => {
     clearPendingSession()
     setScannerMode(null)
+    setEnlargedQr(null)
     setOfferToken('')
     setAnswerToken('')
+    setAnswerFallbackReady(false)
     setPasteInput('')
     setStatusMessage(null)
     setErrorMessage(null)
     setStep('idle')
+  }
+
+  const finishAnswerWithFallback = () => {
+    clearPendingSession()
+    setScannerMode(null)
+    setEnlargedQr(null)
+    setAnswerToken('')
+    setAnswerFallbackReady(false)
+    setConnectedPath('relay')
+    setConnectedSummary('Iroh relay fallback')
+    setStatusMessage(null)
+    setErrorMessage(null)
+    setStep('connected')
   }
 
   const promoteSession = (
@@ -132,23 +152,28 @@ export default function LocalPairing(props: LocalPairingProps) {
       pendingSession = null
     }
 
+    setEnlargedQr(null)
     upsertPeer(peerEndpointId, Date.now(), 'browser-web', 'Local peer')
     setPeerTransport(peerEndpointId, path, icePair ?? null)
     setConnectionState(path === 'webrtc' ? 'connected' : 'fallback')
 
     if (path === 'webrtc') {
       const pairLabel = icePair ? ` (${icePair.local}/${icePair.remote})` : ''
+      setConnectedPath('webrtc')
       setConnectedSummary(`WebRTC direct${pairLabel}`)
+      setAnswerFallbackReady(false)
       setStatusMessage(null)
       setErrorMessage(null)
       setStep('connected')
       addToast('success', `Local WebRTC connected${pairLabel}`)
     } else {
+      setConnectedPath('relay')
       setConnectedSummary('Iroh relay fallback')
-      setStatusMessage('WebRTC unavailable — using Iroh relay fallback.')
+      setAnswerFallbackReady(false)
+      setStatusMessage(null)
       setErrorMessage(null)
       setStep('connected')
-      addToast('warning', 'WebRTC failed; using Iroh relay fallback')
+      addToast('warning', 'WebRTC unavailable; using Iroh relay fallback')
     }
   }
 
@@ -175,13 +200,28 @@ export default function LocalPairing(props: LocalPairingProps) {
       },
       onFailure(peerEndpointId, reason) {
         if (peerEndpointId && canFallbackToRelay(peerEndpointId)) {
+          // While creating or displaying the Answer QR, keep the QR visible so the offerer can
+          // still scan or paste it to learn our endpoint ID and relay URL.
+          if (step() === 'show-answer' || step() === 'creating-answer' || applyingOffer) {
+            upsertPeer(peerEndpointId, Date.now(), 'browser-web', 'Local peer')
+            setPeerTransport(peerEndpointId, 'relay', null)
+            setConnectionState('fallback')
+            setAnswerFallbackReady(true)
+            setStatusMessage(
+              'WebRTC unavailable — relay fallback ready. Still show or send this Answer QR to the first device.',
+            )
+            addToast('warning', 'WebRTC failed; relay fallback ready after peer applies answer')
+            return
+          }
           promoteSession(session, peerEndpointId, 'relay', null)
           return
         }
         setErrorMessage(reason)
         if (pendingSession === session) {
           pendingSession = null
-          setStep('idle')
+          if (step() !== 'show-answer') {
+            setStep('idle')
+          }
         }
         addToast('error', reason)
       },
@@ -221,11 +261,13 @@ export default function LocalPairing(props: LocalPairingProps) {
   }
 
   const handleApplyOffer = async (rawValue: string) => {
-    if (!state.node || !state.endpointId) return
+    if (!state.node || !state.endpointId || applyingOffer) return
+    applyingOffer = true
     setErrorMessage(null)
-    setScannerMode(null)
     setStatusMessage('Preparing local pairing answer...')
-    setStep('creating-answer')
+    if (scannerMode() !== 'offer') {
+      setStep('creating-answer')
+    }
 
     let session: LocalWebRtcSession | null = null
     try {
@@ -242,29 +284,47 @@ export default function LocalPairing(props: LocalPairingProps) {
       pendingSession = session
       if (offer.r) peersWithRelay.add(offer.e)
 
+      // Keep any active QR scanner camera stream open until local ICE candidates are gathered,
+      // so browsers reveal the device's real LAN host IP in the Answer SDP instead of an
+      // mDNS .local alias.
       const answer = await session.acceptLocalOffer(state.endpointId, offer)
+      setScannerMode(null)
       if (pendingSession !== session) return
       const encodedAnswer = await encodePairingPayload(answer)
       if (pendingSession !== session) return
       setAnswerToken(encodedAnswer)
       setOfferToken('')
       setPasteInput('')
-      setStatusMessage('Show this QR or send the answer code to the first device.')
       setStep('show-answer')
 
-      if (isWebRtcBlocked() && canFallbackToRelay(offer.e)) {
+      if (session.linkState === 'failed' && canFallbackToRelay(offer.e)) {
         upsertPeer(offer.e, Date.now(), 'browser-web', 'Local peer')
         setPeerTransport(offer.e, 'relay', null)
         setConnectionState('fallback')
+        setAnswerFallbackReady(true)
+        setStatusMessage(
+          'WebRTC unavailable — relay fallback ready. Still show or send this Answer QR to the first device.',
+        )
+      } else if (isWebRtcBlocked() && canFallbackToRelay(offer.e)) {
+        upsertPeer(offer.e, Date.now(), 'browser-web', 'Local peer')
+        setPeerTransport(offer.e, 'relay', null)
+        setConnectionState('fallback')
+        setAnswerFallbackReady(true)
         setStatusMessage('WebRTC blocked (?webrtc=block). Relay peer registered; send answer to the first device.')
+      } else {
+        setAnswerFallbackReady(false)
+        setStatusMessage('Show this QR or send the answer code to the first device.')
       }
     } catch (err) {
+      setScannerMode(null)
       if (session && pendingSession !== session) return
       clearPendingSession()
       setStep('paste-offer')
       const message = err instanceof Error ? err.message : String(err)
       setErrorMessage(message)
       addToast('error', message)
+    } finally {
+      applyingOffer = false
     }
   }
 
@@ -429,13 +489,22 @@ export default function LocalPairing(props: LocalPairingProps) {
         <div class="local-pairing__step">
           <div class="local-pairing__step-label">1. Show QR or share link with peer</div>
           <Show when={offerQrUrl()}>
-            <div class="local-pairing__qr-wrap">
+            <button
+              type="button"
+              class="local-pairing__qr-wrap"
+              onClick={() => setEnlargedQr({ src: offerQrUrl()!, title: 'Offer QR' })}
+              title="Click to enlarge QR code for easier scanning"
+            >
               <img
                 src={offerQrUrl()!}
                 alt="QR code for local pairing offer"
                 class="local-pairing__qr-image"
               />
-            </div>
+              <span class="local-pairing__qr-enlarge">
+                <Maximize2 size={11} />
+                Tap to enlarge
+              </span>
+            </button>
           </Show>
           <div class="local-pairing__actions">
             <button
@@ -506,13 +575,22 @@ export default function LocalPairing(props: LocalPairingProps) {
         <div class="local-pairing__step">
           <div class="local-pairing__step-label">Show this Answer QR to the first device</div>
           <Show when={answerQrUrl()}>
-            <div class="local-pairing__qr-wrap">
+            <button
+              type="button"
+              class="local-pairing__qr-wrap"
+              onClick={() => setEnlargedQr({ src: answerQrUrl()!, title: 'Answer QR' })}
+              title="Click to enlarge QR code for easier scanning"
+            >
               <img
                 src={answerQrUrl()!}
                 alt="QR code for local pairing answer"
                 class="local-pairing__qr-image"
               />
-            </div>
+              <span class="local-pairing__qr-enlarge">
+                <Maximize2 size={11} />
+                Tap to enlarge
+              </span>
+            </button>
           </Show>
           <div class="local-pairing__actions">
             <button
@@ -523,16 +601,29 @@ export default function LocalPairing(props: LocalPairingProps) {
               {copiedKind() === 'answer' ? <Check size={13} /> : <Copy size={13} />}
               {copiedKind() === 'answer' ? 'Answer copied' : 'Copy answer'}
             </button>
-            <button type="button" class="btn btn-ghost" onClick={resetToIdle}>
-              Cancel
-            </button>
+            <Show
+              when={answerFallbackReady()}
+              fallback={
+                <button type="button" class="btn btn-ghost" onClick={resetToIdle}>
+                  Cancel
+                </button>
+              }
+            >
+              <button type="button" class="btn btn-subtle" onClick={finishAnswerWithFallback}>
+                Done
+              </button>
+            </Show>
           </div>
         </div>
       </Show>
 
       <Show when={step() === 'connected'}>
         <div class="local-pairing__connected">
-          <div class="local-pairing__connected-row">
+          <div
+            class={`local-pairing__connected-row ${
+              connectedPath() === 'relay' ? 'local-pairing__connected-row--fallback' : ''
+            }`}
+          >
             <CheckCircle2 size={15} />
             <span>{connectedSummary() || 'Connected'}</span>
           </div>
@@ -541,6 +632,33 @@ export default function LocalPairing(props: LocalPairingProps) {
             Pair another device
           </button>
         </div>
+      </Show>
+
+      <Show when={enlargedQr()}>
+        {(qr) => (
+          <div
+            class="local-pairing__qr-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={qr().title}
+            onClick={() => setEnlargedQr(null)}
+          >
+            <div class="local-pairing__qr-modal-card" onClick={(e) => e.stopPropagation()}>
+              <div class="local-pairing__qr-modal-header">
+                <span>{qr().title}</span>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-icon"
+                  onClick={() => setEnlargedQr(null)}
+                  aria-label="Close enlarged QR"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+              <img src={qr().src} alt={qr().title} class="local-pairing__qr-modal-image" />
+            </div>
+          </div>
+        )}
       </Show>
     </section>
   )

@@ -3,6 +3,7 @@ import type {
   Peer,
   PeerPath,
   PairingMode,
+  NearbyState,
   IcePairSummary,
   ReceivedFile,
   RoomConnection,
@@ -16,12 +17,15 @@ import { readPairingHashFromLocation } from './local-pairing'
 
 export const RENDEZVOUS_URL_STORAGE_KEY = 'altair-vega:rendezvous-url'
 export const PAIRING_MODE_STORAGE_KEY = 'altair-vega:pairing-mode'
+export const NEARBY_DISCOVERY_STORAGE_KEY = 'altair-vega:nearby-discovery'
 
 export type AppState = {
   node: WasmBrowserNode | null
   endpointId: string
   code: string
   pairingMode: PairingMode
+  nearbyEnabled: boolean
+  nearbyState: NearbyState
   connectionState: ConnectionState
   roomConnection: RoomConnection | null
   peers: Peer[]
@@ -42,6 +46,10 @@ function getInitialPairingMode(): PairingMode {
   return storedUrl ? 'custom' : 'same-origin'
 }
 
+function getInitialNearbyEnabled(): boolean {
+  return window.localStorage.getItem(NEARBY_DISCOVERY_STORAGE_KEY) === 'true'
+}
+
 function getInitialTheme(): 'light' | 'dark' {
   const stored = window.localStorage.getItem('altair-vega:theme')
   if (stored === 'light' || stored === 'dark') return stored
@@ -53,6 +61,8 @@ const [state, setState] = createStore<AppState>({
   endpointId: '',
   code: generate_short_code(),
   pairingMode: getInitialPairingMode(),
+  nearbyEnabled: getInitialNearbyEnabled(),
+  nearbyState: 'off',
   connectionState: 'starting',
   roomConnection: null,
   peers: [],
@@ -69,6 +79,18 @@ export { state }
 
 export function setPairingMode(mode: PairingMode) {
   setState('pairingMode', mode)
+}
+
+export function setNearbyEnabled(enabled: boolean) {
+  window.localStorage.setItem(NEARBY_DISCOVERY_STORAGE_KEY, enabled ? 'true' : 'false')
+  setState('nearbyEnabled', enabled)
+  if (!enabled) {
+    setState('nearbyState', 'off')
+  }
+}
+
+export function setNearbyState(nearbyState: NearbyState) {
+  setState('nearbyState', nearbyState)
 }
 
 export function setPeerTransport(
@@ -117,9 +139,16 @@ export function clearPeers() {
   setState('selectedPeerId', '')
 }
 
-export function upsertPeer(endpointId: string, connectedAt: number, peerType?: string, label?: string): boolean {
+export function upsertPeer(
+  endpointId: string,
+  connectedAt: number,
+  peerType?: string,
+  label?: string,
+  options?: { autoSelect?: boolean; nearby?: boolean },
+): boolean {
   const selfId = state.endpointId
   if (endpointId === selfId) return false
+  const autoSelect = options?.autoSelect ?? true
 
   const existing = state.peers.find((p) => p.endpointId === endpointId)
   if (existing) {
@@ -132,10 +161,11 @@ export function upsertPeer(endpointId: string, connectedAt: number, peerType?: s
           peer.left = false
           if (peerType !== undefined) peer.peerType = peerType
           if (label !== undefined) peer.label = label
+          if (options?.nearby !== undefined) peer.nearby = options.nearby
         }
       }),
     )
-    if (!state.selectedPeerId) {
+    if (autoSelect && !state.selectedPeerId) {
       setState('selectedPeerId', endpointId)
     }
     return rejoined
@@ -143,21 +173,37 @@ export function upsertPeer(endpointId: string, connectedAt: number, peerType?: s
 
   setState(
     produce((s) => {
-      s.peers.push({ endpointId, lastSeenAt: connectedAt, peerType, label, left: false })
+      s.peers.push({
+        endpointId,
+        lastSeenAt: connectedAt,
+        peerType,
+        label,
+        nearby: options?.nearby,
+        left: false,
+      })
     }),
   )
 
   // Auto-select if nothing is selected yet
-  if (!state.selectedPeerId) {
+  if (autoSelect && !state.selectedPeerId) {
     setState('selectedPeerId', endpointId)
   }
 
   return true
 }
 
-export function markPeerLeft(endpointId: string): boolean {
+export function markPeerLeft(endpointId: string, dropIfUnused = false): boolean {
   const existing = state.peers.find((p) => p.endpointId === endpointId)
-  if (!existing || existing.left) return false
+  if (!existing) return false
+
+  if (dropIfUnused) {
+    const hasHistory = (state.chatMessages[endpointId]?.length ?? 0) > 0
+    if (!hasHistory && state.selectedPeerId !== endpointId) {
+      return removePeer(endpointId)
+    }
+  }
+
+  if (existing.left) return false
 
   setState(
     produce((s) => {
@@ -172,7 +218,14 @@ export function markPeerLeft(endpointId: string): boolean {
 }
 
 export function reconcileRoomPeers(
-  activePeers: Array<{ endpointId: string; connectedAt: number; peerType?: string; label?: string }>,
+  activePeers: Array<{
+    endpointId: string
+    connectedAt: number
+    peerType?: string
+    label?: string
+    nearby?: boolean
+    autoSelect?: boolean
+  }>,
 ) {
   const selfId = state.endpointId
   const activeIds = new Set(activePeers.map((p) => p.endpointId))
@@ -199,7 +252,10 @@ export function reconcileRoomPeers(
 
   for (const peer of activePeers) {
     if (peer.endpointId !== selfId) {
-      upsertPeer(peer.endpointId, peer.connectedAt, peer.peerType, peer.label)
+      upsertPeer(peer.endpointId, peer.connectedAt, peer.peerType, peer.label, {
+        autoSelect: peer.autoSelect,
+        nearby: peer.nearby,
+      })
     }
   }
 }
@@ -256,11 +312,18 @@ export function addChatMessage(msg: ChatMessage) {
   )
 }
 
-export function updateFileInChat(storageKey: string, update: Partial<ChatMessage['fileTransfer']>) {
+export function updateFileInChat(
+  storageKey: string,
+  update: Partial<ChatMessage['fileTransfer']>,
+  peerEndpointId?: string,
+): boolean {
+  let updated = false
   setState(
     produce((s) => {
-      for (const peerId of Object.keys(s.chatMessages)) {
+      const peerIds = peerEndpointId ? [peerEndpointId] : Object.keys(s.chatMessages)
+      for (const peerId of peerIds) {
         const msgs = s.chatMessages[peerId]
+        if (!msgs) continue
         const msg = [...msgs].reverse().find(
           (m) => m.variant === 'file' && m.fileTransfer?.storageKey === storageKey,
         )
@@ -270,11 +333,13 @@ export function updateFileInChat(storageKey: string, update: Partial<ChatMessage
             next.bytesComplete = msg.fileTransfer.bytesComplete
           }
           Object.assign(msg.fileTransfer, next)
+          updated = true
           return
         }
       }
     }),
   )
+  return updated
 }
 
 export function clearChat() {

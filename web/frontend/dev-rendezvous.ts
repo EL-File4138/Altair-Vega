@@ -1,7 +1,9 @@
 import type { ViteDevServer } from 'vite'
 import { WebSocketServer, type WebSocket } from 'ws'
 import {
+  RENDEZVOUS_NEARBY_MODE,
   RENDEZVOUS_PATH,
+  normalizeClientNetworkGroup,
   type RendezvousClientEvent,
   type RendezvousServerEvent,
   type RoomPeerInfo,
@@ -30,17 +32,39 @@ export function createDevRendezvousPlugin() {
           return
         }
 
+        const mode = url.searchParams.get('mode')?.trim()
         const code = url.searchParams.get('code')?.trim()
         const endpointId = url.searchParams.get('endpointId')?.trim()
         const peerType = url.searchParams.get('peerType')?.trim() || undefined
         const label = url.searchParams.get('label')?.trim() || undefined
-        if (!code || !endpointId) {
+        if (!endpointId) {
+          socket.destroy()
+          return
+        }
+
+        let roomKey: string | null = null
+        if (mode === RENDEZVOUS_NEARBY_MODE) {
+          const cfIp = request.headers['cf-connecting-ip']
+          const forwarded = request.headers['x-forwarded-for']
+          const rawIp =
+            (Array.isArray(cfIp) ? cfIp[0] : cfIp) ??
+            (Array.isArray(forwarded) ? forwarded[0] : forwarded)?.split(',')[0] ??
+            request.socket.remoteAddress
+          const group = normalizeClientNetworkGroup(rawIp)
+          if (group) {
+            roomKey = `nearby:${group}`
+          }
+        } else if (code) {
+          roomKey = `code:${code}`
+        }
+
+        if (!roomKey) {
           socket.destroy()
           return
         }
 
         wss.handleUpgrade(request, socket, head, (ws) => {
-          attachPeer(rooms, ws, code, endpointId, peerType, label)
+          attachPeer(rooms, ws, roomKey, endpointId, peerType, label)
         })
       })
     },

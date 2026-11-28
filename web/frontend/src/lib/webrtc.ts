@@ -28,6 +28,8 @@ export type IcePairSummary = {
 export const DATA_CHANNEL_LABEL = 'iroh-webrtc'
 const DEFAULT_GATHER_TIMEOUT_MS = 2500
 const DISCONNECTED_GRACE_MS = 4500
+const ANSWER_KEEPALIVE_INTERVAL_MS = 4000
+const ANSWER_KEEPALIVE_MAX_MS = 90_000
 const DEFAULT_STUN_URLS = [
   'stun:stun.cloudflare.com:3478',
   'stun:stun.l.google.com:19302',
@@ -169,8 +171,11 @@ export class LocalWebRtcSession {
   private state: WebRtcLinkState = 'idle'
   private closed = false
   private openedOnce = false
+  private pendingFailureReason: string | null = null
   private connectTimer = 0
   private disconnectTimer = 0
+  private answerKeepaliveTimer = 0
+  private answerKeepaliveCount = 0
   private node: WasmBrowserNode
   private callbacks: WebRtcSessionCallbacks
 
@@ -202,6 +207,58 @@ export class LocalWebRtcSession {
       window.clearTimeout(this.disconnectTimer)
       this.disconnectTimer = 0
     }
+    this.stopAnswerKeepalive()
+  }
+
+  private stopAnswerKeepalive() {
+    if (this.answerKeepaliveTimer) {
+      window.clearInterval(this.answerKeepaliveTimer)
+      this.answerKeepaliveTimer = 0
+    }
+  }
+
+  private startAnswerKeepalive(pc: RTCPeerConnection) {
+    this.stopAnswerKeepalive()
+    if (isWebRtcBlocked()) return
+    this.answerKeepaliveCount = 0
+    const maxTicks = Math.floor(ANSWER_KEEPALIVE_MAX_MS / ANSWER_KEEPALIVE_INTERVAL_MS)
+    const tick = () => {
+      if (
+        this.closed ||
+        this.openedOnce ||
+        this.pc !== pc ||
+        pc.iceConnectionState === 'connected' ||
+        pc.iceConnectionState === 'completed'
+      ) {
+        this.stopAnswerKeepalive()
+        return
+      }
+      if (this.answerKeepaliveCount >= maxTicks) {
+        this.stopAnswerKeepalive()
+        return
+      }
+      this.answerKeepaliveCount += 1
+      const port = 9000 + this.answerKeepaliveCount
+      // Lowest-priority RFC 5737 / RFC 3849 documentation candidates keep Firefox nICEr's
+      // ICE checklist in `checking` while waiting for the user to scan/apply the Answer QR,
+      // so the offerer's incoming peer-reflexive (prflx) packets still succeed up to 90s later.
+      void pc
+        .addIceCandidate({
+          candidate: `candidate:avka4_${this.answerKeepaliveCount} 1 udp 1 192.0.2.1 ${port} typ host`,
+          sdpMid: '0',
+          sdpMLineIndex: 0,
+        })
+        .catch(() => undefined)
+      void pc
+        .addIceCandidate({
+          candidate: `candidate:avka6_${this.answerKeepaliveCount} 1 udp 1 2001:db8::1 ${port} typ host`,
+          sdpMid: '0',
+          sdpMLineIndex: 0,
+        })
+        .catch(() => undefined)
+    }
+    tick()
+    this.answerKeepaliveTimer = window.setInterval(tick, ANSWER_KEEPALIVE_INTERVAL_MS)
   }
 
   private detachChannel(channel: RTCDataChannel | null = this.dc) {
@@ -257,6 +314,7 @@ export class LocalWebRtcSession {
 
     const handleOpen = async () => {
       if (this.closed || this.state === 'failed' || !this.remoteEndpointId || !this.pc) return
+      this.stopAnswerKeepalive()
       if (this.connectTimer) {
         window.clearTimeout(this.connectTimer)
         this.connectTimer = 0
@@ -313,6 +371,7 @@ export class LocalWebRtcSession {
       if (ice === 'failed') {
         this.handleFailure('WebRTC ICE connection failed')
       } else if (ice === 'connected' || ice === 'completed') {
+        this.stopAnswerKeepalive()
         if (this.disconnectTimer) {
           window.clearTimeout(this.disconnectTimer)
           this.disconnectTimer = 0
@@ -340,6 +399,12 @@ export class LocalWebRtcSession {
 
   private handleFailure(reason: string) {
     if (this.closed || this.state === 'failed') return
+    if (this.state === 'gathering') {
+      // Finish producing the offer/answer payload first so the peer can still receive our
+      // EndpointId + relay URL (or connect once it applies the answer).
+      this.pendingFailureReason = reason
+      return
+    }
     this.closed = true
     this.clearTimers()
     this.releaseHandles()
@@ -352,13 +417,24 @@ export class LocalWebRtcSession {
     this.callbacks.onFailure?.(this.remoteEndpointId, reason)
   }
 
+  private getLocalIceServers(): RTCIceServer[] {
+    // Use STUN when online so local QR pairing still negotiates direct WebRTC even when
+    // mDNS .local hostnames cannot resolve across OSes or devices are on different subnets.
+    // Never contacts the rendezvous server; falls back to host-only [] when offline.
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return []
+    }
+    return getStunIceServers()
+  }
+
   async createLocalOffer(localEndpointId: string): Promise<LocalPairingPayload> {
     this.closed = false
     this.openedOnce = false
+    this.pendingFailureReason = null
     this.setState('gathering')
     recordDiagnostic({ atMs: 0, stage: 'webrtc', outcome: 'start' })
 
-    const pc = new RTCPeerConnection(buildRtcConfig([]))
+    const pc = new RTCPeerConnection(buildRtcConfig(this.getLocalIceServers()))
     this.wirePeerConnection(pc)
 
     const dc = pc.createDataChannel(DATA_CHANNEL_LABEL, {
@@ -419,19 +495,29 @@ export class LocalWebRtcSession {
     }
     this.closed = false
     this.openedOnce = false
+    this.pendingFailureReason = null
     this.registerPeerMetadata(offer)
     this.setState('gathering')
     recordDiagnostic({ atMs: 0, stage: 'webrtc', outcome: 'start' })
 
-    const pc = new RTCPeerConnection(buildRtcConfig([]))
+    const pc = new RTCPeerConnection(buildRtcConfig(this.getLocalIceServers()))
     this.wirePeerConnection(pc)
     pc.addEventListener('datachannel', (event) => {
       if (this.closed) return
       this.wireDataChannel(event.channel)
     })
 
-    await pc.setRemoteDescription({ type: 'offer', sdp: offer.s })
+    // Strip a=end-of-candidates from the remote offer so the answerer's ICE agent stays open
+    // for trickle keepalives and incoming peer-reflexive (prflx) packets while the user scans
+    // or pastes the Answer QR back to the offerer.
+    const offerSdp = offer.s
+      .split(/\r?\n/)
+      .filter((line) => line.trim() !== 'a=end-of-candidates')
+      .join('\r\n')
+
+    await pc.setRemoteDescription({ type: 'offer', sdp: offerSdp })
     if (this.closed) throw new Error('Pairing cancelled')
+    this.startAnswerKeepalive(pc)
     const answer = await pc.createAnswer()
     if (this.closed) throw new Error('Pairing cancelled')
     await pc.setLocalDescription(answer)
@@ -446,6 +532,15 @@ export class LocalWebRtcSession {
 
     const relayUrl = this.node.home_relay_url() ?? undefined
     this.setState('connecting')
+    if (this.pendingFailureReason) {
+      const reason = this.pendingFailureReason
+      this.pendingFailureReason = null
+      queueMicrotask(() => {
+        if (!this.closed && !this.openedOnce) {
+          this.handleFailure(reason)
+        }
+      })
+    }
     return {
       v: 1,
       t: 'a',
@@ -491,13 +586,13 @@ export class RoomWebRtcManager {
   private earlyCandidates = new Map<string, Array<WebRtcIceCandidatePayload | null>>()
   private getNode: () => WasmBrowserNode | null
   private getLocalEndpointId: () => string
-  private getRoomConnection: () => RoomConnection | null
+  private getRoomConnection: (peerEndpointId: string) => RoomConnection | null
   private callbacks: RoomWebRtcCallbacks
 
   constructor(
     getNode: () => WasmBrowserNode | null,
     getLocalEndpointId: () => string,
-    getRoomConnection: () => RoomConnection | null,
+    getRoomConnection: (peerEndpointId: string) => RoomConnection | null,
     callbacks: RoomWebRtcCallbacks = {},
   ) {
     this.getNode = getNode
@@ -506,10 +601,13 @@ export class RoomWebRtcManager {
     this.callbacks = callbacks
   }
 
-  syncPeers(peers: Array<{ endpointId: string; peerType?: string }>) {
+  syncPeers(
+    peers: Array<{ endpointId: string; peerType?: string }>,
+    keepIds?: Set<string>,
+  ) {
     const activeIds = new Set(peers.map((peer) => peer.endpointId))
     for (const peerId of [...this.sessions.keys()]) {
-      if (!activeIds.has(peerId)) {
+      if (!activeIds.has(peerId) && !keepIds?.has(peerId)) {
         this.closePeer(peerId, false)
       }
     }
@@ -520,6 +618,20 @@ export class RoomWebRtcManager {
 
   handlePeerJoined(peerEndpointId: string, peerType?: string) {
     this.handlePeerPresent(peerEndpointId, peerType)
+  }
+
+  connectPeer(peerEndpointId: string, peerType?: string) {
+    if (peerType !== 'browser-web') return
+    const localEndpointId = this.getLocalEndpointId()
+    if (!localEndpointId || peerEndpointId === localEndpointId) return
+    if (!this.getNode() || !this.getRoomConnection(peerEndpointId)) return
+
+    const existing = this.sessions.get(peerEndpointId)
+    if (existing && !existing.closed && existing.state !== 'failed' && existing.state !== 'closed') {
+      return
+    }
+
+    void this.startOffer(peerEndpointId)
   }
 
   handlePeerLeft(peerEndpointId: string) {
@@ -538,7 +650,7 @@ export class RoomWebRtcManager {
     if (peerType !== 'browser-web') return
     const localEndpointId = this.getLocalEndpointId()
     if (!localEndpointId || peerEndpointId === localEndpointId) return
-    if (!this.getNode() || !this.getRoomConnection()) return
+    if (!this.getNode() || !this.getRoomConnection(peerEndpointId)) return
 
     // Deterministic tie-breaker so only one browser initiates an offer per pair.
     if (localEndpointId >= peerEndpointId) return
@@ -591,7 +703,7 @@ export class RoomWebRtcManager {
   }
 
   private sendSignal(peerEndpointId: string, payload: WebRtcSignalPayload) {
-    const room = this.getRoomConnection()
+    const room = this.getRoomConnection(peerEndpointId)
     if (!room) return
     room.sendRelay(peerEndpointId, payload)
   }
@@ -771,7 +883,7 @@ export class RoomWebRtcManager {
 
   private async startOffer(peerEndpointId: string) {
     const node = this.getNode()
-    if (!node || !this.getRoomConnection()) return
+    if (!node || !this.getRoomConnection(peerEndpointId)) return
 
     const sessionId = generateId()
     recordDiagnostic({ atMs: 0, stage: 'webrtc', outcome: 'start' })
@@ -818,7 +930,7 @@ export class RoomWebRtcManager {
   private async handleOffer(fromEndpointId: string, payload: WebRtcOfferPayload) {
     if (!payload.sdp || !payload.sessionId) return
     const node = this.getNode()
-    if (!node || !this.getRoomConnection()) return
+    if (!node || !this.getRoomConnection(fromEndpointId)) return
 
     const localEndpointId = this.getLocalEndpointId()
     const existing = this.sessions.get(fromEndpointId)

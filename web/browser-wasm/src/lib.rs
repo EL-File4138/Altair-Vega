@@ -8,7 +8,7 @@ mod browser {
     use async_channel::Sender;
     use iroh::{
         Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey, TransportAddr,
-        endpoint::Connection,
+        endpoint::{Connection, QuicTransportConfig, VarInt},
         protocol::{AcceptError, ProtocolHandler, Router},
     };
     use n0_future::{Stream, StreamExt};
@@ -260,8 +260,21 @@ mod browser {
             let secret_key = SecretKey::generate();
             let sink = Arc::new(WasmDataChannelSink::new());
             let webrtc_transport = Arc::new(WebRtcTransport::new(secret_key.public(), sink));
+            let transport_config = QuicTransportConfig::builder()
+                .stream_receive_window(VarInt::from_u32(8 * 1024 * 1024))
+                .send_window(16 * 1024 * 1024)
+                .congestion_controller_factory(Arc::new(
+                    crate::webrtc_transport::BrowserBbr3Config::default(),
+                ))
+                .build();
+            let mut crypto_provider = (*iroh::tls::default_provider()).clone();
+            crypto_provider.cipher_suites.sort_by_key(|suite| {
+                u8::from(suite.suite() != rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256)
+            });
             let endpoint = Endpoint::builder(iroh::endpoint::presets::N0)
+                .crypto_provider(Arc::new(crypto_provider))
                 .secret_key(secret_key)
+                .transport_config(transport_config)
                 .add_custom_transport(webrtc_transport.clone())
                 .path_selector(Arc::new(PreferWebRtcPathSelector))
                 .hooks(DiagnosticHooks {

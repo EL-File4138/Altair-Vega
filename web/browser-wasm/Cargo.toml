@@ -19,6 +19,7 @@ iroh = { version = "1.5.0", default-features = false, features = ["tls-ring", "u
 iroh-base = "1.5.0"
 n0-future = "0.3.2"
 n0-watcher = "1.0.1"
+noq-proto = { version = "1.5.0", default-features = false }
 noq-udp = { version = "1.5.0", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -28,6 +29,7 @@ tracing-subscriber = { version = "0.3.23", features = ["fmt"] }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 console_error_panic_hook = "0.1.7"
 js-sys = "0.3.107"
+rustls = { version = "0.23.46", default-features = false }
 serde-wasm-bindgen = "0.6.5"
 tracing-subscriber-wasm = "0.1.0"
 wasm-bindgen = "0.2.130"

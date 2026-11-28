@@ -117,7 +117,9 @@ export async function storeReceivedChunkAtomic(input: {
   const db = await openStorage()
   const chunkKey = makeChunkKey(input.storageKey, input.chunkIndex)
   return new Promise<PersistedReceivedFile>((resolve, reject) => {
-    const tx = db.transaction([RECEIVED_FILE_STORE, RECEIVED_FILE_CHUNK_STORE], 'readwrite')
+    const tx = db.transaction([RECEIVED_FILE_STORE, RECEIVED_FILE_CHUNK_STORE], 'readwrite', {
+      durability: 'relaxed',
+    })
     const manifestStore = tx.objectStore(RECEIVED_FILE_STORE)
     const chunkStore = tx.objectStore(RECEIVED_FILE_CHUNK_STORE)
 

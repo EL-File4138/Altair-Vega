@@ -1,5 +1,6 @@
 use std::{
     fmt, io,
+    num::NonZeroUsize,
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
@@ -18,7 +19,8 @@ use n0_future::Stream;
 /// Custom transport identifier for Altair-Vega's browser WebRTC DataChannel transport ("webr").
 pub const WEBRTC_TRANSPORT_ID: u64 = altair_vega::diagnostics::WEBRTC_TRANSPORT_ID;
 
-const INBOUND_CHANNEL_CAPACITY: usize = 512;
+const INBOUND_CHANNEL_CAPACITY: usize = 4096;
+const MAX_TRANSMIT_SEGMENTS: usize = 16;
 
 /// Encodes a peer's Iroh [`EndpointId`] as a WebRTC [`CustomAddr`].
 pub fn peer_custom_addr(endpoint_id: EndpointId) -> CustomAddr {
@@ -165,6 +167,10 @@ impl<S: PeerDatagramSink> CustomEndpoint for WebRtcEndpoint<S> {
         })
     }
 
+    fn max_transmit_segments(&self) -> NonZeroUsize {
+        NonZeroUsize::new(MAX_TRANSMIT_SEGMENTS).expect("MAX_TRANSMIT_SEGMENTS must be nonzero")
+    }
+
     fn poll_recv(
         &mut self,
         cx: &mut Context<'_>,
@@ -297,6 +303,143 @@ impl PathSelector for PreferWebRtcPathSelector {
             selection.set(&path);
         }
         selection
+    }
+}
+
+/// Compensate for browser `setTimeout` 4ms nesting clamp against `noq-proto`'s 2ms pacer bucket.
+///
+/// `Bbr3::window()` (cwnd) remains unchanged so in-flight bytes stay strictly BBRv3-bounded, while
+/// scaling `pacing_rate` gives the 2ms pacer bucket a ~6ms burst capacity matching browser timer
+/// wake granularity.
+const BROWSER_PACING_SCALE: u64 = 3;
+
+#[cfg(target_arch = "wasm32")]
+type ProtoInstant = n0_future::time::Instant;
+#[cfg(not(target_arch = "wasm32"))]
+type ProtoInstant = std::time::Instant;
+
+#[derive(Debug, Default)]
+pub struct BrowserBbr3Config {
+    inner: std::sync::Arc<noq_proto::congestion::Bbr3Config>,
+}
+
+impl noq_proto::congestion::ControllerFactory for BrowserBbr3Config {
+    fn build(
+        self: std::sync::Arc<Self>,
+        now: ProtoInstant,
+        current_mtu: u16,
+    ) -> Box<dyn noq_proto::congestion::Controller> {
+        Box::new(BrowserBbr3 {
+            inner: self.inner.clone().build(now, current_mtu),
+        })
+    }
+}
+
+#[derive(Debug)]
+struct BrowserBbr3 {
+    inner: Box<dyn noq_proto::congestion::Controller>,
+}
+
+impl noq_proto::congestion::Controller for BrowserBbr3 {
+    fn on_sent(&mut self, now: ProtoInstant, bytes: u64, largest_pn: u64) {
+        self.inner.on_sent(now, bytes, largest_pn);
+    }
+
+    fn on_packet_sent(&mut self, now: ProtoInstant, bytes: u16, pn: u64) {
+        self.inner.on_packet_sent(now, bytes, pn);
+    }
+
+    fn on_cwnd_limited(&mut self) {
+        self.inner.on_cwnd_limited();
+    }
+
+    fn on_ack(
+        &mut self,
+        now: ProtoInstant,
+        sent: ProtoInstant,
+        bytes: u64,
+        pn: u64,
+        app_limited: bool,
+        rtt: &noq_proto::RttEstimator,
+    ) {
+        self.inner.on_ack(now, sent, bytes, pn, app_limited, rtt);
+    }
+
+    fn on_end_acks(
+        &mut self,
+        now: ProtoInstant,
+        in_flight: u64,
+        app_limited: bool,
+        largest_packet_num_acked: Option<u64>,
+    ) {
+        self.inner
+            .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
+    }
+
+    fn on_congestion_event(
+        &mut self,
+        now: ProtoInstant,
+        sent: ProtoInstant,
+        is_persistent_congestion: bool,
+        is_ecn: bool,
+        lost_bytes: u64,
+        largest_lost_pn: u64,
+    ) {
+        self.inner.on_congestion_event(
+            now,
+            sent,
+            is_persistent_congestion,
+            is_ecn,
+            lost_bytes,
+            largest_lost_pn,
+        );
+    }
+
+    fn on_packet_lost(&mut self, lost_bytes: u16, pn: u64, now: ProtoInstant) {
+        self.inner.on_packet_lost(lost_bytes, pn, now);
+    }
+
+    fn on_spurious_congestion_event(&mut self) {
+        self.inner.on_spurious_congestion_event();
+    }
+
+    fn on_mtu_update(&mut self, new_mtu: u16) {
+        self.inner.on_mtu_update(new_mtu);
+    }
+
+    fn on_ack_frequency_update(
+        &mut self,
+        ack_eliciting_threshold: u64,
+        requested_max_ack_delay: std::time::Duration,
+    ) {
+        self.inner
+            .on_ack_frequency_update(ack_eliciting_threshold, requested_max_ack_delay);
+    }
+
+    fn window(&self) -> u64 {
+        self.inner.window()
+    }
+
+    fn metrics(&self) -> noq_proto::congestion::ControllerMetrics {
+        let mut metrics = self.inner.metrics();
+        metrics.pacing_rate = metrics
+            .pacing_rate
+            .map(|rate| rate.saturating_mul(BROWSER_PACING_SCALE));
+        metrics
+    }
+
+    fn clone_box(&self) -> Box<dyn noq_proto::congestion::Controller> {
+        Box::new(Self {
+            inner: self.inner.clone_box(),
+        })
+    }
+
+    fn initial_window(&self) -> u64 {
+        self.inner.initial_window()
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+        self
     }
 }
 

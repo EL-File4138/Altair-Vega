@@ -301,8 +301,7 @@ mod browser {
             let mut addrs = Vec::new();
             if self.webrtc_transport.has_peer(endpoint_id) {
                 addrs.push(TransportAddr::Custom(peer_custom_addr(endpoint_id)));
-            }
-            if let Some(relay_url) = self
+            } else if let Some(relay_url) = self
                 .shared
                 .peer_relay_urls
                 .lock()

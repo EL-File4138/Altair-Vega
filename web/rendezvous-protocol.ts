@@ -47,11 +47,51 @@ export type ResumeReplyPayload = {
 
 export type ResumeRelayPayload = ResumeQueryPayload | ResumeReplyPayload
 
+export type WebRtcIceCandidatePayload = {
+  candidate: string
+  sdpMid?: string | null
+  sdpMLineIndex?: number | null
+  usernameFragment?: string | null
+}
+
+export type WebRtcOfferPayload = {
+  type: 'webrtc-offer'
+  sessionId: string
+  sdp: string
+  relayUrl?: string
+}
+
+export type WebRtcAnswerPayload = {
+  type: 'webrtc-answer'
+  sessionId: string
+  sdp: string
+  relayUrl?: string
+}
+
+export type WebRtcCandidatePayload = {
+  type: 'webrtc-candidate'
+  sessionId: string
+  candidate: WebRtcIceCandidatePayload | null
+}
+
+export type WebRtcClosePayload = {
+  type: 'webrtc-close'
+  sessionId: string
+}
+
+export type WebRtcSignalPayload =
+  | WebRtcOfferPayload
+  | WebRtcAnswerPayload
+  | WebRtcCandidatePayload
+  | WebRtcClosePayload
+
+export type RendezvousRelayPayload = ResumeRelayPayload | WebRtcSignalPayload
+
 export type RendezvousServerEvent =
   | { type: 'snapshot'; peers: RoomPeerInfo[] }
   | { type: 'peer-joined'; endpointId: string; connectedAt: number; peerType?: string; label?: string }
   | { type: 'peer-left'; endpointId: string }
-  | { type: 'relay'; fromEndpointId: string; payload: ResumeRelayPayload }
+  | { type: 'relay'; fromEndpointId: string; payload: RendezvousRelayPayload }
 
 export type RendezvousClientEvent =
-  | { type: 'relay'; toEndpointId: string; payload: ResumeRelayPayload }
+  | { type: 'relay'; toEndpointId: string; payload: RendezvousRelayPayload }

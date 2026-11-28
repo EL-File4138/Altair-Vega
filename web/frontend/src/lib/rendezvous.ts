@@ -1,5 +1,5 @@
 import { describeRendezvousClose, RENDEZVOUS_PATH } from '../../../rendezvous-protocol'
-import type { ResumeRelayPayload, RendezvousEvent, RoomConnection, PresenceMessage } from './types'
+import type { RendezvousEvent, RoomConnection, PresenceMessage } from './types'
 
 const DEFAULT_RENDEZVOUS_URL = import.meta.env.VITE_DEFAULT_RENDEZVOUS_URL?.trim() ?? ''
 const DEFAULT_RENDEZVOUS_PATH = import.meta.env.VITE_RENDEZVOUS_PATH?.trim() || RENDEZVOUS_PATH

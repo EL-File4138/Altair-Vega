@@ -1,4 +1,29 @@
 /* Shared TypeScript types for Altair Vega web frontend */
+import type {
+  RendezvousRelayPayload,
+  ResumeQueryPayload,
+  ResumeRelayPayload,
+  ResumeReplyPayload,
+  WebRtcAnswerPayload,
+  WebRtcCandidatePayload,
+  WebRtcClosePayload,
+  WebRtcIceCandidatePayload,
+  WebRtcOfferPayload,
+  WebRtcSignalPayload,
+} from '../../../rendezvous-protocol'
+
+export type {
+  RendezvousRelayPayload,
+  ResumeQueryPayload,
+  ResumeRelayPayload,
+  ResumeReplyPayload,
+  WebRtcAnswerPayload,
+  WebRtcCandidatePayload,
+  WebRtcClosePayload,
+  WebRtcIceCandidatePayload,
+  WebRtcOfferPayload,
+  WebRtcSignalPayload,
+}
 
 export type BrowserEvent =
   | { type: 'ready'; endpointId: string }
@@ -85,34 +110,12 @@ export type RendezvousEvent =
   | { type: 'snapshot'; peers: Array<{ endpointId: string; connectedAt: number; peerType?: string; label?: string }> }
   | { type: 'peer-joined'; endpointId: string; connectedAt: number; peerType?: string; label?: string }
   | { type: 'peer-left'; endpointId: string }
-  | { type: 'relay'; fromEndpointId: string; payload: ResumeRelayPayload }
+  | { type: 'relay'; fromEndpointId: string; payload: RendezvousRelayPayload }
 
 export type RoomConnection = {
   close: () => void
-  sendRelay: (toEndpointId: string, payload: ResumeRelayPayload) => void
+  sendRelay: (toEndpointId: string, payload: RendezvousRelayPayload) => void
 }
-
-export type ResumeQueryPayload = {
-  type: 'resume-query'
-  requestId: string
-  sourceEndpointId: string
-  storageKey: string
-  hashHex: string
-  sizeBytes: number
-  chunkSizeBytes: number
-  name: string
-  mimeType: string
-}
-
-export type ResumeReplyPayload = {
-  type: 'resume-reply'
-  requestId: string
-  storageKey: string
-  localBytes: number
-  missingRanges: Array<{ start: number; end: number }>
-}
-
-export type ResumeRelayPayload = ResumeQueryPayload | ResumeReplyPayload
 
 export type PairingMode = 'same-origin' | 'webrtc-local' | 'custom'
 

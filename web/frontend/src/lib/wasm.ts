@@ -1,7 +1,7 @@
 import type { WasmBrowserNode } from 'altair-vega-browser'
-import type { BrowserEvent, RawBrowserEvent, PersistedReceivedFile, PersistedReceivedFileChunk } from './types'
+import type { BrowserEvent, RawBrowserEvent, PersistedReceivedFile } from './types'
 import { makeStorageKey } from './format'
-import { loadReceivedFileManifest, loadReceivedChunk, storeReceivedChunk, storeReceivedManifest } from './storage'
+import { loadReceivedFileManifest, storeReceivedChunkAtomic, storeReceivedManifest } from './storage'
 
 export async function spawnNode(): Promise<WasmBrowserNode> {
   const { WasmBrowserNode } = await import('altair-vega-browser')
@@ -76,35 +76,21 @@ export async function persistReceivedChunk(
   node: WasmBrowserNode,
 ): Promise<PersistedReceivedFile> {
   const bytes = node.take_received_chunk(BigInt(event.transferId), BigInt(event.chunkIndex))
-  const stableBytes = new Uint8Array(bytes.byteLength)
-  stableBytes.set(bytes)
-
+  const stableBytes = bytes.slice()
   const storageKey = makeStorageKey(event.endpointId, event.hashHex)
-  const existing = await loadReceivedFileManifest(storageKey)
-  const existingChunk = await loadReceivedChunk(storageKey, event.chunkIndex)
-  const bytesComplete = (existing?.bytesComplete ?? 0) + (existingChunk ? 0 : event.chunkBytes)
-  const record: PersistedReceivedFile = {
+  return storeReceivedChunkAtomic({
     storageKey,
     transferId: event.transferId,
     endpointId: event.endpointId,
     name: event.name,
     sizeBytes: event.sizeBytes,
-    bytesComplete,
     chunkSizeBytes: event.chunkSizeBytes,
-    hashHex: event.hashHex,
-    mimeType: event.mimeType,
-    storedAt: existing?.storedAt ?? Date.now(),
-    completed: bytesComplete >= event.sizeBytes,
-  }
-  const chunk: PersistedReceivedFileChunk = {
-    chunkKey: `${storageKey}:${event.chunkIndex}`,
-    storageKey,
     chunkIndex: event.chunkIndex,
     chunkBytes: event.chunkBytes,
-    bytes: stableBytes.buffer.slice(0),
-  }
-  await storeReceivedChunk(record, chunk)
-  return record
+    hashHex: event.hashHex,
+    mimeType: event.mimeType,
+    bytes: stableBytes.buffer,
+  })
 }
 
 export async function markReceivedFileCompleted(

@@ -73,15 +73,15 @@ export function setPairingMode(mode: PairingMode) {
 
 export function setPeerTransport(
   endpointId: string,
-  path?: PeerPath,
-  icePair?: IcePairSummary,
+  path?: PeerPath | null,
+  icePair?: IcePairSummary | null,
 ) {
   setState(
     produce((s) => {
       const peer = s.peers.find((p) => p.endpointId === endpointId)
       if (!peer) return
-      if (path !== undefined) peer.path = path
-      if (icePair !== undefined) peer.icePair = icePair
+      if (path !== undefined) peer.path = path ?? undefined
+      if (icePair !== undefined) peer.icePair = icePair ?? undefined
     }),
   )
 }

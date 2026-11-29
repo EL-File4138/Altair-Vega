@@ -146,8 +146,8 @@ npm run deploy:dry-run --prefix web/diagnostics-worker
 
 Release validation still requires manual drills on actual target systems for macOS, Windows, browser matrix coverage, launcher behavior, reconnect behavior, and long-running native sync.
 
-PWA/service-worker behavior should be validated in a browser application panel after deployment: confirm installability, cached-first startup, background update fetch, and next-refresh activation semantics.
+PWA/service-worker behavior should be validated in a browser application panel after deployment: confirm installability, network-first HTML navigation with offline cache fallback, cached static asset serving, and updated shell activation on reload.
 
 ## Release Discipline
 
-Product functionality is frozen during release hardening. The narrow exception is launcher reliability and privacy-preserving diagnostics. Other changes should be limited to bug fixes, validation shorthand, packaging, release automation, and documentation. Do not add new product features unless the release scope is explicitly reopened.
+Product functionality is frozen during release-candidate validation. Changes should be limited to bug fixes, validation shorthand, packaging, release automation, and documentation unless scope is explicitly reopened.

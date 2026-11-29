@@ -1,6 +1,6 @@
 # Contributing
 
-Altair Vega is pre-release. Keep changes focused, reviewable, and release-safe.
+Altair Vega is currently in release-candidate validation (`1.0.0-rc1`). Keep changes focused, reviewable, and release-safe.
 
 ## Workflow
 

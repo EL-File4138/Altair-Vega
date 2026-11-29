@@ -602,9 +602,13 @@ export default function App() {
       addChatMessage({ id: generateId(), direction: 'sent', variant: 'file', peerEndpointId: targetPeerId, timestamp: Date.now(),
         fileTransfer: { name: file.name, sizeBytes: bytes.byteLength, bytesComplete: 0, hashHex, mimeType, completed: bytes.byteLength === 0, storageKey, blobUrl },
       })
-      const resume = await requestResumeInfo(getSignalingConnection(targetPeerId), state.endpointId, targetPeerId, {
-        storageKey, hashHex, sizeBytes: bytes.byteLength, chunkSizeBytes: FILE_CHUNK_SIZE_BYTES, name: file.name, mimeType,
-      })
+      const targetPeer = state.peers.find((peer) => peer.endpointId === targetPeerId)
+      const resume =
+        targetPeer?.peerType === 'native-browser-peer'
+          ? null
+          : await requestResumeInfo(getSignalingConnection(targetPeerId), state.endpointId, targetPeerId, {
+              storageKey, hashHex, sizeBytes: bytes.byteLength, chunkSizeBytes: FILE_CHUNK_SIZE_BYTES, name: file.name, mimeType,
+            })
       const missingRanges = resume?.missingRanges ?? fullMissingRanges(bytes.byteLength, FILE_CHUNK_SIZE_BYTES)
       const transferredBytes = rangeBytes(missingRanges, bytes.byteLength, FILE_CHUNK_SIZE_BYTES)
       const startedAt = performance.now()

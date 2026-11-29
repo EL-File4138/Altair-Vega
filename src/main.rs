@@ -34,6 +34,7 @@ use url::Url;
 
 mod browser_peer;
 mod sync_docs;
+mod webrtc_native;
 
 async fn connect_async(
     url: &str,

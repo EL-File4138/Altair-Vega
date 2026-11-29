@@ -16,6 +16,7 @@ pub mod runtime;
 pub mod sync;
 #[cfg(all(feature = "telemetry", not(target_arch = "wasm32")))]
 pub mod telemetry;
+pub mod webrtc_transport;
 
 pub use bootstrap::{CURRENT_PROTOCOL_VERSION, IrohBootstrapBundle, PeerCapabilities};
 pub use code::{ShortCode, ShortCodeError};

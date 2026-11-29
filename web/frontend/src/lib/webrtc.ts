@@ -581,6 +581,10 @@ type RoomPeerSession = {
   disconnectTimer: number
 }
 
+function isWebRtcCapablePeer(peerType?: string): boolean {
+  return peerType === 'browser-web' || peerType === 'native-browser-peer'
+}
+
 export class RoomWebRtcManager {
   private sessions = new Map<string, RoomPeerSession>()
   private earlyCandidates = new Map<string, Array<WebRtcIceCandidatePayload | null>>()
@@ -621,7 +625,7 @@ export class RoomWebRtcManager {
   }
 
   connectPeer(peerEndpointId: string, peerType?: string) {
-    if (peerType !== 'browser-web') return
+    if (!isWebRtcCapablePeer(peerType)) return
     const localEndpointId = this.getLocalEndpointId()
     if (!localEndpointId || peerEndpointId === localEndpointId) return
     if (!this.getNode() || !this.getRoomConnection(peerEndpointId)) return
@@ -647,7 +651,7 @@ export class RoomWebRtcManager {
   }
 
   private handlePeerPresent(peerEndpointId: string, peerType?: string) {
-    if (peerType !== 'browser-web') return
+    if (!isWebRtcCapablePeer(peerType)) return
     const localEndpointId = this.getLocalEndpointId()
     if (!localEndpointId || peerEndpointId === localEndpointId) return
     if (!this.getNode() || !this.getRoomConnection(peerEndpointId)) return

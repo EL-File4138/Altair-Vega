@@ -1,23 +1,30 @@
-use altair_vega::FileDescriptor;
+use altair_vega::{
+    FileDescriptor,
+    diagnostics::Path as DiagnosticPath,
+    webrtc_transport::{PreferWebRtcPathSelector, WebRtcTransport},
+};
 use anyhow::{Context, Result, bail, ensure};
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use iroh::{
-    Endpoint,
-    endpoint::Connection,
+    Endpoint, SecretKey,
+    endpoint::{Connection, QuicTransportConfig, VarInt},
     protocol::{AcceptError, ProtocolHandler, Router},
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::{fs, io::AsyncWriteExt};
+use tokio::{fs, io::AsyncWriteExt, sync::mpsc};
 use tokio_tungstenite::{
     connect_async,
     tungstenite::{Error as WebSocketError, Message, protocol::CloseFrame},
 };
 use url::Url;
+
+use crate::webrtc_native::{NativeDataChannelSink, NativeWebRtcManager, WebRtcSignalPayload};
 
 pub const BROWSER_MESSAGE_ALPN: &[u8] = b"altair-vega/browser-message/1";
 pub const BROWSER_FILE_ALPN: &[u8] = b"altair-vega/browser-file/1";
@@ -47,12 +54,66 @@ struct BrowserPeerFileHandler {
     output_dir: PathBuf,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RoomPeer {
+    endpoint_id: String,
+    peer_type: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+enum RendezvousServerEvent {
+    Snapshot {
+        peers: Vec<RoomPeer>,
+    },
+    PeerJoined {
+        #[serde(rename = "endpointId")]
+        endpoint_id: String,
+        #[serde(rename = "peerType")]
+        peer_type: Option<String>,
+    },
+    PeerLeft {
+        #[serde(rename = "endpointId")]
+        endpoint_id: String,
+    },
+    Relay {
+        #[serde(rename = "fromEndpointId")]
+        from_endpoint_id: String,
+        payload: serde_json::Value,
+    },
+}
+
+fn connection_path_label(connection: &Connection) -> &'static str {
+    connection
+        .paths()
+        .iter()
+        .find(|path| path.is_selected())
+        .map(|path| DiagnosticPath::from_transport(path.remote_addr()).as_str())
+        .unwrap_or("unknown")
+}
+
 pub async fn run_browser_peer(code: String, room_url: String, output_dir: PathBuf) -> Result<()> {
     fs::create_dir_all(&output_dir)
         .await
         .with_context(|| format!("create browser peer output dir at {}", output_dir.display()))?;
 
+    let secret_key = SecretKey::generate();
+    let local_id = secret_key.public();
+    let webrtc_sink = Arc::new(NativeDataChannelSink::new());
+    let webrtc_transport = Arc::new(WebRtcTransport::new(local_id, webrtc_sink));
+
+    let transport_config = QuicTransportConfig::builder()
+        .stream_receive_window(VarInt::from_u32(8 * 1024 * 1024))
+        .send_window(16 * 1024 * 1024)
+        .congestion_controller_factory(Arc::new(noq_proto::congestion::Bbr3Config::default()))
+        .build();
+
     let endpoint = altair_vega::diagnostics::attach(Endpoint::builder(iroh::endpoint::presets::N0))
+        .secret_key(secret_key)
+        .transport_config(transport_config)
+        .add_custom_transport(webrtc_transport.clone())
+        .path_selector(Arc::new(PreferWebRtcPathSelector))
         .alpns(vec![
             BROWSER_MESSAGE_ALPN.to_vec(),
             BROWSER_FILE_ALPN.to_vec(),
@@ -71,6 +132,10 @@ pub async fn run_browser_peer(code: String, room_url: String, output_dir: PathBu
             },
         )
         .spawn();
+
+    // Wait briefly for the home relay to come up so signaling can advertise it
+    // for instant relay fallback, without blocking offline LAN sessions.
+    let _ = tokio::time::timeout(Duration::from_secs(3), router.endpoint().online()).await;
 
     let mut url = Url::parse(&room_url).context("parse browser peer room URL")?;
     url.query_pairs_mut()
@@ -94,7 +159,17 @@ pub async fn run_browser_peer(code: String, room_url: String, output_dir: PathBu
     println!("output dir: {}", output_dir.display());
     println!("press Ctrl+C to stop");
 
-    let (_write, mut read) = ws.split();
+    let (mut write, mut read) = ws.split();
+    let (ws_out_tx, mut ws_out_rx) = mpsc::channel::<String>(128);
+    let writer_task = tokio::spawn(async move {
+        while let Some(payload) = ws_out_rx.recv().await {
+            if write.send(Message::Text(payload.into())).await.is_err() {
+                break;
+            }
+        }
+    });
+    let webrtc_manager =
+        NativeWebRtcManager::new(router.endpoint().clone(), webrtc_transport, ws_out_tx);
 
     tokio::select! {
         result = shutdown_signal() => {
@@ -102,8 +177,50 @@ pub async fn run_browser_peer(code: String, room_url: String, output_dir: PathBu
         }
         result = async {
             while let Some(message) = read.next().await {
-                if let Message::Close(frame) = message? {
-                    bail!(rendezvous_close_message(frame));
+                match message? {
+                    Message::Close(frame) => {
+                        bail!(rendezvous_close_message(frame));
+                    }
+                    Message::Text(text) => {
+                        if let Ok(event) = serde_json::from_str::<RendezvousServerEvent>(&text) {
+                            match event {
+                                RendezvousServerEvent::Snapshot { peers } => {
+                                    for peer in peers {
+                                        webrtc_manager
+                                            .handle_peer_present(
+                                                &peer.endpoint_id,
+                                                peer.peer_type.as_deref(),
+                                            )
+                                            .await;
+                                    }
+                                }
+                                RendezvousServerEvent::PeerJoined {
+                                    endpoint_id,
+                                    peer_type,
+                                } => {
+                                    webrtc_manager
+                                        .handle_peer_present(&endpoint_id, peer_type.as_deref())
+                                        .await;
+                                }
+                                RendezvousServerEvent::PeerLeft { endpoint_id } => {
+                                    webrtc_manager.handle_peer_left(&endpoint_id).await;
+                                }
+                                RendezvousServerEvent::Relay {
+                                    from_endpoint_id,
+                                    payload,
+                                } => {
+                                    if let Ok(signal) =
+                                        serde_json::from_value::<WebRtcSignalPayload>(payload)
+                                    {
+                                        webrtc_manager
+                                            .handle_signal(&from_endpoint_id, signal)
+                                            .await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             Ok::<(), anyhow::Error>(())
@@ -112,6 +229,8 @@ pub async fn run_browser_peer(code: String, room_url: String, output_dir: PathBu
         }
     }
 
+    webrtc_manager.shutdown().await;
+    writer_task.abort();
     router
         .shutdown()
         .await
@@ -202,7 +321,11 @@ impl ProtocolHandler for BrowserPeerMessageHandler {
             .await
             .map_err(map_accept_error)?;
         let packet: BrowserPacket = serde_json::from_slice(&bytes).map_err(map_accept_error)?;
-        println!("browser message from {remote_id}: {}", packet.body);
+        let path = connection_path_label(&connection);
+        println!(
+            "browser message from {remote_id} (via {path}): {}",
+            packet.body
+        );
         send.write_all(b"ok").await.map_err(map_accept_error)?;
         send.finish()?;
         connection.closed().await;
@@ -277,8 +400,9 @@ impl ProtocolHandler for BrowserPeerFileHandler {
             .map_err(map_accept_error)?;
         file.flush().await.map_err(map_accept_error)?;
 
+        let path = connection_path_label(&connection);
         println!(
-            "browser file from {remote_id}: {} ({} bytes) saved to {}",
+            "browser file from {remote_id} (via {path}): {} ({} bytes) saved to {}",
             header.descriptor.name,
             total_bytes,
             output_path.display()
@@ -385,4 +509,66 @@ fn unique_output_path(output_dir: &Path, name: &str) -> PathBuf {
 
 fn map_accept_error(err: impl std::fmt::Display) -> AcceptError {
     std::io::Error::other(err.to_string()).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rendezvous_server_events_match_wire_schema() {
+        let snapshot: RendezvousServerEvent = serde_json::from_str(
+            r#"{"type":"snapshot","peers":[{"endpointId":"abc","connectedAt":1,"peerType":"browser-web","label":"Browser Web"}]}"#,
+        )
+        .expect("snapshot should deserialize");
+        assert!(matches!(
+            snapshot,
+            RendezvousServerEvent::Snapshot { ref peers }
+                if peers.len() == 1
+                    && peers[0].endpoint_id == "abc"
+                    && peers[0].peer_type.as_deref() == Some("browser-web")
+        ));
+
+        let joined: RendezvousServerEvent = serde_json::from_str(
+            r#"{"type":"peer-joined","endpointId":"def","connectedAt":2,"peerType":"browser-web","label":"Browser Web"}"#,
+        )
+        .expect("flat peer-joined should deserialize");
+        assert!(matches!(
+            joined,
+            RendezvousServerEvent::PeerJoined {
+                ref endpoint_id,
+                ref peer_type,
+            } if endpoint_id == "def" && peer_type.as_deref() == Some("browser-web")
+        ));
+
+        let left: RendezvousServerEvent =
+            serde_json::from_str(r#"{"type":"peer-left","endpointId":"def"}"#)
+                .expect("peer-left should deserialize");
+        assert!(matches!(
+            left,
+            RendezvousServerEvent::PeerLeft { ref endpoint_id } if endpoint_id == "def"
+        ));
+
+        let relay: RendezvousServerEvent = serde_json::from_str(
+            r#"{"type":"relay","fromEndpointId":"def","payload":{"type":"webrtc-candidate","sessionId":"s1","candidate":null}}"#,
+        )
+        .expect("relay should deserialize");
+        let RendezvousServerEvent::Relay {
+            from_endpoint_id,
+            payload,
+        } = relay
+        else {
+            panic!("expected relay event");
+        };
+        assert_eq!(from_endpoint_id, "def");
+        let signal: WebRtcSignalPayload =
+            serde_json::from_value(payload).expect("webrtc null candidate should deserialize");
+        assert!(matches!(
+            signal,
+            WebRtcSignalPayload::Candidate {
+                ref session_id,
+                candidate: None,
+            } if session_id == "s1"
+        ));
+    }
 }

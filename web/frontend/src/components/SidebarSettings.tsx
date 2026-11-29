@@ -139,7 +139,7 @@ export default function SidebarSettings() {
       window.localStorage.setItem(PAIRING_MODE_STORAGE_KEY, 'webrtc-local')
       switchOutOfActiveRoom()
       setPairingMode('webrtc-local')
-      addToast('info', 'Switched to Local (no server) pairing')
+      addToast('info', 'Switched to Peer to Peer pairing')
     } else if (option === 'custom') {
       window.localStorage.removeItem(PAIRING_MODE_STORAGE_KEY)
       setPairingMode('custom')
@@ -240,8 +240,8 @@ export default function SidebarSettings() {
               <label class="rendezvous-option" classList={{ 'rendezvous-option--selected': selectedOption() === 'webrtc-local' }}>
                 <input type="radio" name="rendezvous" class="rendezvous-radio" checked={selectedOption() === 'webrtc-local'} onChange={() => handleOptionChange('webrtc-local')} />
                 <div class="rendezvous-option__content">
-                  <span class="rendezvous-option__label">Local (no server)</span>
-                  <span class="rendezvous-option__desc">Pair directly via QR or text on your network</span>
+                  <span class="rendezvous-option__label">Peer to Peer</span>
+                  <span class="rendezvous-option__desc">Pair directly via QR or text without a rendezvous server</span>
                 </div>
               </label>
 

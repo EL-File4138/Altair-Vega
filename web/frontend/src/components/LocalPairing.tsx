@@ -394,11 +394,11 @@ export default function LocalPairing(props: LocalPairingProps) {
   const ready = () => Boolean(state.node && state.endpointId)
 
   return (
-    <section class="local-pairing card" aria-label="Local pairing">
+    <section class="local-pairing card" aria-label="Peer to Peer pairing">
       <div class="local-pairing__header">
         <span class="local-pairing__title">
           <Wifi size={14} />
-          Local Pairing
+          Peer to Peer
         </span>
         <span class="pill pill-neutral">No server</span>
       </div>
@@ -413,7 +413,7 @@ export default function LocalPairing(props: LocalPairingProps) {
 
       <Show when={step() === 'idle'}>
         <p class="local-pairing__hint">
-          Pair directly with another browser on your network using QR or copy/paste.
+          Pair directly with another browser using QR or copy/paste.
         </p>
         <div class="local-pairing__actions">
           <button

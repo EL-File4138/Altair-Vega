@@ -73,7 +73,7 @@ dependencies = [
 
 [[package]]
 name = "altair-vega"
-version = "0.9.4"
+version = "1.0.0-rc1"
 dependencies = [
  "anyhow",
  "async-channel",

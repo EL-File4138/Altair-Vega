@@ -81,6 +81,7 @@ This builds the native CLI locally and installs `altair-vega` into Cargo's binar
 - Send and resume file transfers between native and browser peers.
 - Sync a native folder between two peers with explicit bidirectional `--join` mode.
 - Prefer native same-LAN discovery when available, with short-code rendezvous as fallback.
+- Establish direct WebRTC paths inside `iroh` between browser peers and `serve browser-peer` (via short-code rooms, opt-in **Discover nearby** same-network discovery, or **Peer to Peer** two-way QR/text pairing), falling back to stock `iroh` relays when WebRTC is unavailable or blocked.
 - Run the native CLI from disposable launcher scripts with RAM-first runtime state where available.
 - Use raw `iroh` tickets with `--naked` when bypassing short-code rendezvous is preferred.
 - Official builds collect bounded connectivity diagnostics, with native runtime opt-out; diagnostics never include transfer payloads, files, codes, tickets, raw errors, URLs, network addresses, or stable peer IDs.
@@ -112,7 +113,7 @@ Altair-Vega saves the latest short code or naked ticket in `.altair-pair/pair-st
 
 Debug native builds default to the local development rendezvous URL. Release native builds, including `cargo install --git`, default to the hosted rendezvous URL. Set `ALTAIR_VEGA_DEFAULT_RENDEZVOUS=<URL>` at build time to change the native default, or pass `--room-url <URL>` at runtime.
 
-Browser builds use `VITE_DEFAULT_RENDEZVOUS_URL` at build time. See `.env.example` for safe placeholder values.
+Browser builds use `VITE_DEFAULT_RENDEZVOUS_URL` (and optionally `VITE_WEBRTC_STUN_URLS` to override the default STUN servers for browser WebRTC) at build time. See `.env.example` for safe placeholder values.
 
 ## Disposable Native Launcher
 
@@ -139,9 +140,8 @@ See `CONTRIBUTING.md`. During release hardening, product functionality is frozen
 
 ## Roadmap
 
-- Current focus: release hardening, deployment readiness, platform validation, and artifact preparation.
+- Current focus: release candidate validation, deployment readiness, and artifact preparation.
 - Deferred: multi-peer/N-way bidirectional sync.
-- Deferred: browser WebRTC/local discovery until the relevant `iroh` transport APIs are stable enough for release use.
 
 ## Status
 

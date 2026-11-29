@@ -9,12 +9,13 @@ Altair Vega has three release surfaces:
 - Rendezvous Worker: Cloudflare Worker/Durable Object WebSocket room service used only for peer discovery and signaling.
 - Diagnostics Worker: separate Cloudflare Worker that accepts bounded connectivity reports and writes them to private R2 storage; it is not part of the transfer service.
 
-Native peers use `iroh` directly for endpoint connections, local discovery, file transfer, and native sync. Browser peers use the WASM peer package for browser-to-browser transfer behavior and the frontend rendezvous client for WebSocket signaling. The rendezvous Worker coordinates room membership and forwards signaling messages; it does not persist room contents or transferred payloads. The browser shell is served statically and can be cached by its service worker; app updates are fetched in the background and take effect on the next refresh/new page lifecycle.
+Native peers use `iroh` directly for endpoint connections, local discovery, file transfer, and native sync, and `serve browser-peer` also supports a WebRTC DataChannel custom transport for direct transfers with browser peers. Browser peers use the WASM peer package for `iroh` connectivity (including the WebRTC DataChannel custom transport with automatic fallback to stock `iroh` relays) and the frontend rendezvous client for WebSocket signaling. The rendezvous Worker coordinates room membership (both short-code rooms and opt-in IP-grouped `mode=nearby` rooms) and forwards resume and WebRTC signaling messages; it does not persist room contents, addresses, or transferred payloads. In **Peer to Peer** mode, two browsers can also pair out-of-band via two-way QR code or pasted offer/answer tokens without contacting a rendezvous server. The browser shell is served statically and can be cached by its service worker; app updates are fetched on reload and take effect immediately for new pages.
 
 High-level data flow:
 
 - Native-to-native local path: short code scopes discovery, peers exchange bootstrap data locally, then transfer over `iroh`.
-- Native/browser rendezvous path: peers join a Worker room by code, exchange signaling/bootstrap messages, then transfer through the supported peer transport.
+- Browser-to-browser direct pairing path: peers exchange compressed SDP/EndpointId offer and answer tokens via QR or text paste in **Peer to Peer** mode, then carry `iroh` traffic over a WebRTC DataChannel (falling back to `iroh` relays when online and WebRTC fails).
+- Native/browser rendezvous path: peers join a Worker room by code (or opt into same-network **Discover nearby**), exchange signaling/bootstrap messages (including STUN-only WebRTC negotiation between browser peers and `serve browser-peer`), then transfer over `iroh`.
 - Native sync path: one peer hosts a docs namespace, a second peer follows or joins, and filesystem changes reconcile through the sync manifest policy.
 
 ## Project Structure
@@ -126,6 +127,9 @@ cargo build --release
 Browser validation:
 
 ```sh
+cargo test --manifest-path web/browser-wasm/Cargo.toml
+cargo clippy --manifest-path web/browser-wasm/Cargo.toml --all-targets -- -D warnings
+cargo clippy --manifest-path web/browser-wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
 npm run build:wasm:release --prefix web/frontend
 npm run build --prefix web/frontend
 ```

@@ -57,6 +57,16 @@ VITE_RENDEZVOUS_PATH=__altair_vega_rendezvous
 
 Relative paths support subdirectory deployments. For example, a web app hosted at `/tools/altair-vega/` resolves `__altair_vega_rendezvous` to `/tools/altair-vega/__altair_vega_rendezvous`. Use an absolute path like `/__altair_vega_rendezvous` when the Worker is mounted at the origin root.
 
+Browser WebRTC uses public STUN servers (`stun.cloudflare.com:3478` and `stun.l.google.com:19302`) by default and does not use TURN. To override them at build time, set a comma-separated list of `stun:` URLs:
+
+```sh
+VITE_WEBRTC_STUN_URLS=stun:stun.cloudflare.com:3478,stun:stun.l.google.com:19302
+```
+
+The native `altair-vega serve browser-peer` command uses the same STUN defaults for direct WebRTC with browser peers and accepts `ALTAIR_VEGA_WEBRTC_STUN_URLS` at runtime to override them.
+
+The rendezvous Worker also supports opt-in same-network discovery (`mode=nearby`), grouping peers that share a normalized public client IP (or IPv6 `/64` prefix) into a hashed Durable Object room without persisting addresses.
+
 If you also build your own native binary, set the matching native default before compiling:
 
 ```sh

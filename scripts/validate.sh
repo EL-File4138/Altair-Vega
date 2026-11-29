@@ -33,8 +33,11 @@ run() {
 run cargo fmt --check
 run cargo fmt --manifest-path web/browser-wasm/Cargo.toml --check
 run cargo clippy --all-targets --all-features -- -D warnings
+run cargo clippy --manifest-path web/browser-wasm/Cargo.toml --all-targets -- -D warnings
+run cargo clippy --manifest-path web/browser-wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
 run cargo test
 run cargo test --all-features
+run cargo test --manifest-path web/browser-wasm/Cargo.toml
 run sh scripts/test-startup.sh
 
 if [ "$mode" = full ] || [ "$mode" = release ]; then

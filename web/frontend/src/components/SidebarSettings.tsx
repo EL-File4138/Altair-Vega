@@ -336,15 +336,18 @@ export default function SidebarSettings() {
           </div>
 
           <footer class="sidebar-settings__footer" aria-label="Project links">
-            <a href={RELEASE_URL} target="_blank" rel="noreferrer">v{packageInfo.version}</a>
-            <span aria-hidden="true">|</span>
-            <a href={TELEMETRY_URL} target="_blank" rel="noreferrer">Telemetry</a>
-            <span aria-hidden="true">|</span>
-            <a href="https://github.com/EL-File4138/Altair-Vega" target="_blank" rel="noreferrer">GitHub</a>
-            <span aria-hidden="true">|</span>
-            <a href="https://github.com/EL-File4138" target="_blank" rel="noreferrer">Author</a>
-            <span aria-hidden="true">|</span>
-            <a href="https://github.com/sponsors/EL-File4138" target="_blank" rel="noreferrer">Donate</a>
+            <div class="sidebar-settings__footer-row">
+              <a href={RELEASE_URL} target="_blank" rel="noreferrer">v{packageInfo.version}</a>
+              <span aria-hidden="true">|</span>
+              <a href={TELEMETRY_URL} target="_blank" rel="noreferrer">Telemetry</a>
+            </div>
+            <div class="sidebar-settings__footer-row">
+              <a href="https://github.com/EL-File4138/Altair-Vega" target="_blank" rel="noreferrer">GitHub</a>
+              <span aria-hidden="true">|</span>
+              <a href="https://github.com/EL-File4138" target="_blank" rel="noreferrer">Author</a>
+              <span aria-hidden="true">|</span>
+              <a href="https://github.com/sponsors/EL-File4138" target="_blank" rel="noreferrer">Donate</a>
+            </div>
           </footer>
         </div>
       </Show>

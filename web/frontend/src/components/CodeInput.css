@@ -57,7 +57,7 @@
 
 .code-input-display {
   display: grid;
-  grid-template-columns: minmax(4.8ch, 0.82fr) auto minmax(0, 1fr) auto minmax(0, 1fr) auto minmax(0, 1fr);
+  grid-template-columns: minmax(0, 0.86fr) auto minmax(0, 1fr) auto minmax(0, 1fr) auto minmax(0, 1fr);
   align-items: center;
   gap: 0;
   min-height: 32px;
@@ -75,7 +75,7 @@
   height: 32px;
   width: auto;
   min-width: 0;
-  padding: 0 7px;
+  padding: 0 4px;
   border: 1px solid var(--color-border-subtle);
   border-radius: calc(var(--radius-lg) - 4px);
   background: color-mix(in srgb, var(--color-surface-raised) 86%, var(--color-surface));
@@ -116,7 +116,7 @@
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  width: 14px;
+  width: 10px;
   color: var(--color-text-muted);
   font-family: var(--font-mono);
   font-size: 0.7rem;
